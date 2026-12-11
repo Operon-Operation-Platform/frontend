@@ -2,7 +2,7 @@ services:
   - type: web
     name: operon-api
     runtime: docker
-    repo: https://github.com/Operon-Operation-Platform/backend.git
+    repo: https://github.com/Operon-Operation-Platform/git
     branch: feat/core-backend-implementation
     dockerContext: ./app
     dockerfilePath: ./app/Dockerfile
@@ -13,6 +13,8 @@ services:
       - key: DATABASE_URL
         sync: false
       - key: REDIS_URL
+        sync: false
+      - key: GROQ_API_KEY
         sync: false
       - key: HF_TOKEN
         sync: false

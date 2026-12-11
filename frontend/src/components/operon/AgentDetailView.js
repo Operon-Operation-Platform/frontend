@@ -54,7 +54,7 @@ export default function AgentDetailView({
     name: "",
     description: "",
     instructions: "",
-    model: "meta-llama/Llama-3.3-70B-Instruct",
+    model: "openai/gpt-oss-120b",
   });
   const [savingConfig, setSavingConfig] = useState(false);
   const [availableTools, setAvailableTools] = useState([]);
@@ -113,7 +113,7 @@ export default function AgentDetailView({
           name: data.name || "",
           description: data.description || "",
           instructions: data.instructions || "",
-          model: data.model_config_settings?.model || "meta-llama/Llama-3.3-70B-Instruct",
+          model: data.model_config_settings?.model || "openai/gpt-oss-120b",
         });
       }
 
@@ -393,7 +393,7 @@ export default function AgentDetailView({
               <p className="text-sm font-bold text-slate-900 dark:text-slate-100 mt-2 truncate">
                 {details?.model_config_settings?.model || "Not configured"}
               </p>
-              <span className="text-[11px] text-slate-400 mt-1 block">Hugging Face Provider</span>
+              <span className="text-[11px] text-slate-400 mt-1 block">Groq Provider</span>
             </div>
           </div>
 
@@ -670,14 +670,14 @@ export default function AgentDetailView({
             </div>
 
             <div>
-              <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1">Hugging Face Model Selection</label>
+              <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider mb-1">Groq Model Selection</label>
               <select
                 value={editForm.model}
                 onChange={(e) => setEditForm({ ...editForm, model: e.target.value })}
                 className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 dark:border-slate-700 focus:outline-none focus:ring-2 focus:ring-blue-500 bg-white dark:bg-slate-900"
               >
-                <option value="meta-llama/Llama-3.3-70B-Instruct">meta-llama/Llama-3.3-70B-Instruct</option>
-                <option value="deepseek-ai/DeepSeek-R1-Distill-Qwen-32B">deepseek-ai/DeepSeek-R1-Distill-Qwen-32B</option>
+                <option value="openai/gpt-oss-120b">openai/gpt-oss-120b</option>
+                <option value="openai/gpt-oss-20b">openai/gpt-oss-20b</option>
               </select>
             </div>
 
@@ -800,3 +800,4 @@ export default function AgentDetailView({
     </div>
   );
 }
+

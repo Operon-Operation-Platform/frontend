@@ -18,7 +18,7 @@ npm ci
 npm run dev
 ```
 
-Open `http://localhost:3000`. By default, API requests target `http://localhost:8001`. See the [backend guide](https://github.com/Operon-Operation-Platform/backend/blob/feat/core-backend-implementation/README.md) to start the API.
+Open `http://localhost:3000`. By default, API requests target `http://localhost:8000` (the default local FastAPI port). If you start the API with Docker Compose, which exposes port 8001, set `NEXT_PUBLIC_API_BASE_URL=http://localhost:8001`. See the [backend guide](https://github.com/Operon-Operation-Platform/backend/blob/feat/core-backend-implementation/README.md) to start the API.
 
 ## Configuration
 
@@ -26,7 +26,7 @@ The API base URL is selected in this order:
 
 1. `NEXT_PUBLIC_API_BASE_URL` — full API base URL.
 2. `NEXT_PUBLIC_API_HOST` — host name, to which the app adds `https://`.
-3. Local default — `http://localhost:8001`.
+3. Local default — `http://localhost:8000`.
 
 `NEXT_PUBLIC_*` settings are exposed to browser code and embedded during the Next.js build. Set only public values there. Never put API keys, signing secrets, or user credentials in frontend variables.
 
@@ -110,11 +110,11 @@ flowchart TD
     UI -->|resume/chat/publish| Client
 ```
 
-`src/api/operon.js` groups Operon endpoints, `endpoints.js` lists route paths, `client.js` sends authenticated requests, and `OperonContext.js` coordinates user/workspace session state. The builder collects input and renders backend workflow output; it does not perform model inference in the browser. Plain-English parsing, integration credentials, tool execution, and database writes belong to the backend.
+`src/api/operon.js` groups Operon endpoints, `endpoints.js` lists route paths, `client.js` sends authenticated requests, and `OperonContext.js` coordinates user/workspace session state. The builder collects input and renders backend workflow output; it does not perform model inference in the browser. Plain-English parsing, integration credentials, tool execution, and database writes belong to the 
 
 ## Credentials and browser security
 
-The frontend must receive only public configuration such as `NEXT_PUBLIC_API_HOST` or `NEXT_PUBLIC_API_BASE_URL`. These values become visible in the built browser bundle. Do not put `HF_TOKEN`, model-provider keys, integration tokens, `SECRET_KEY`, database credentials, or private user credentials in frontend environment variables or source code. The backend README describes credential types, encryption, and provider setup.
+The frontend must receive only public configuration such as `NEXT_PUBLIC_API_HOST` or `NEXT_PUBLIC_API_BASE_URL`. These values become visible in the built browser bundle. Do not put `GROQ_API_KEY`, model-provider keys, integration tokens, `SECRET_KEY`, database credentials, or private user credentials in frontend environment variables or source code. The backend README describes credential types, encryption, and provider setup.
 
 The API client sends the user's session token to the configured API. Authentication and workspace authorization must be enforced by the API for every request; hiding or filtering content in React is not an authorization boundary. If the API base URL changes, rebuild the frontend and allow its origin in backend CORS settings.
 
@@ -139,3 +139,4 @@ The API client sends the user's session token to the configured API. Authenticat
 ## Build and deployment relationships
 
 In the combined checkout the frontend source is under `frontend/`. The root `render.yaml` references a separate frontend repository/branch and a separate backend repository/branch, so deployment source is determined by those service definitions. The frontend container listens on `10000` or the host-supplied `PORT`. Confirm that the deployed API host, backend CORS allowlist, route versions, and built `NEXT_PUBLIC_*` value agree.
+

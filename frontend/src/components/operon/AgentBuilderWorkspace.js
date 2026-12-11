@@ -86,7 +86,7 @@ export default function AgentBuilderWorkspace({ onClose, onAgentPublished }) {
     prompt: "",
     business_objective: "",
     instructions: "",
-    model: "meta-llama/Llama-3.3-70B-Instruct",
+    model: "openai/gpt-oss-120b",
   });
 
   // ── JSON Form ─────────────────────────────────────────────────────────
@@ -514,8 +514,8 @@ export default function AgentBuilderWorkspace({ onClose, onAgentPublished }) {
                     onChange={(e) => setPeForm({ ...peForm, model: e.target.value })}
                     className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 focus:outline-none focus:ring-2 focus:ring-blue-500 bg-white"
                   >
-                    <option value="meta-llama/Llama-3.3-70B-Instruct">Llama 3.3 70B Instruct (Hugging Face)</option>
-                    <option value="deepseek-ai/DeepSeek-R1-Distill-Qwen-32B">DeepSeek R1 Distill Qwen 32B (Hugging Face)</option>
+                    <option value="openai/gpt-oss-120b">GPT OSS 120B (Groq)</option>
+                    <option value="openai/gpt-oss-20b">GPT OSS 20B (Groq)</option>
                   </select>
                 </div>
               </div>
@@ -952,3 +952,4 @@ export default function AgentBuilderWorkspace({ onClose, onAgentPublished }) {
     </div>
   );
 }
+

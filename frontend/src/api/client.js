@@ -26,7 +26,7 @@ export function setAuthToken(token) {
 }
 /**
  * Thin fetch wrapper. Throws ApiError on non-2xx responses.
- * Wire setAuthToken() after login when connecting the backend.
+ * Wire setAuthToken() after login when connecting the 
  */
 export async function apiRequest(path, options = {}) {
     const { body, auth = true, headers: customHeaders, ...rest } = options;
