@@ -23,6 +23,7 @@ import { operonApi } from "../../api/operon";
 const SOURCE_TYPE_LABELS = {
   postgres: { label: "PostgreSQL", badge: "SQL Database", color: "bg-blue-50 text-blue-700" },
   mysql:    { label: "MySQL", badge: "SQL Database", color: "bg-cyan-50 text-cyan-700" },
+  sqlite:   { label: "SQLite", badge: "Embedded SQL", color: "bg-slate-100 text-slate-700" },
   neo4j:    { label: "Neo4j Graph", badge: "Graph Database", color: "bg-emerald-50 text-emerald-700" },
   vector:   { label: "Vector Store", badge: "Vector Embeddings", color: "bg-purple-50 text-purple-700" },
   hybrid:   { label: "Hybrid RAG", badge: "Legacy source type", color: "bg-indigo-50 text-indigo-700" },
@@ -359,7 +360,7 @@ export default function DataSourcesView({ onRefresh }) {
               <Database className="w-10 h-10 text-slate-300 mx-auto mb-3" />
               <h3 className="text-sm font-semibold text-slate-900">No data sources connected</h3>
               <p className="text-xs text-slate-500 max-w-sm mx-auto mt-1 mb-4">
-                Register a source and its access rules. External database connections are not configured yet.
+                Connect your external PostgreSQL, MySQL, or SQLite database and bind its allowlisted tables to your agents.
               </p>
               <button
                 onClick={() => setShowConnectModal(true)}
@@ -401,7 +402,13 @@ export default function DataSourcesView({ onRefresh }) {
                         </div>
                       </div>
                       <div className="flex items-center gap-2">
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-blue-50 text-blue-700 border border-blue-200">
+                        <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium border ${
+                          s.status === "connected"
+                            ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                            : s.status === "error"
+                            ? "bg-red-50 text-red-700 border-red-200"
+                            : "bg-blue-50 text-blue-700 border-blue-200"
+                        }`}>
                           <CheckCircle2 className="w-3 h-3" /> {s.status || "Registered"}
                         </span>
                         <button
@@ -595,8 +602,8 @@ Search document text that has been added to this workspace's knowledge indexes.
                   <Database className="w-4 h-4" />
                 </div>
                 <div>
-                  <h3 className="text-sm font-bold text-slate-900">Register Data Source</h3>
-                  <p className="text-[11px] text-slate-500">Source metadata only; external connectivity is not configured.</p>
+                  <h3 className="text-sm font-bold text-slate-900">Connect External Database</h3>
+                  <p className="text-[11px] text-slate-500">Credentials are encrypted at rest and bound to your workspace agents.</p>
                 </div>
               </div>
               <button
@@ -636,11 +643,28 @@ Search document text that has been added to this workspace's knowledge indexes.
                 >
                   <option value="postgres">PostgreSQL</option>
                   <option value="mysql">MySQL</option>
+                  <option value="sqlite">SQLite</option>
                   <option value="neo4j">Neo4j Graph Database</option>
                 </select>
               </div>
 
-              <p className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800">This saves source metadata and access rules. External database connectivity is not configured yet.</p>
+              <div>
+                <label className="block text-slate-700 font-medium mb-1">Connection URI</label>
+                <input
+                  type="password"
+                  placeholder={
+                    connectForm.source_type === "mysql"
+                      ? "mysql://user:password@host:3306/database"
+                      : connectForm.source_type === "sqlite"
+                      ? "sqlite:///C:/path/to/database.db"
+                      : "postgresql://user:password@host:5432/database"
+                  }
+                  value={connectForm.connection_uri}
+                  onChange={(e) => setConnectForm({ ...connectForm, connection_uri: e.target.value })}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-200 font-mono text-slate-800 focus:outline-none focus:border-blue-600"
+                />
+                <p className="text-[10px] text-slate-400 mt-1">Encrypted using Fernet AES before storage. Never returned in plaintext.</p>
+              </div>
 
               <div>
                 <label className="block text-slate-700 font-medium mb-1">Allowlisted Tables</label>
@@ -672,9 +696,14 @@ Search document text that has been added to this workspace's knowledge indexes.
                 <div className={`p-3 rounded-lg border text-xs space-y-1 ${testResult.success ? "bg-green-50 border-green-200 text-green-800" : "bg-amber-50 border-amber-200 text-amber-800"}`}>
                   <div className="flex items-center gap-1.5 font-semibold">
                     {testResult.success ? <CheckCircle2 className="w-4 h-4 text-green-600" /> : <AlertCircle className="w-4 h-4 text-amber-600" />}
-                    <span>{testResult.success ? "Connection verified" : "Connection test unavailable"}</span>
+                    <span>{testResult.success ? "Connection verified" : "Connection test failed"}</span>
                   </div>
                   <p className="text-[11px]">{testResult.message}</p>
+                  {Array.isArray(testResult.discovered_tables) && testResult.discovered_tables.length > 0 && (
+                    <p className="text-[11px] font-mono">
+                      Tables: {testResult.discovered_tables.join(", ")}
+                    </p>
+                  )}
                 </div>
               )}
 

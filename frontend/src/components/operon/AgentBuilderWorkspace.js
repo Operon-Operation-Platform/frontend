@@ -76,6 +76,8 @@ export default function AgentBuilderWorkspace({ onClose, onAgentPublished }) {
   // "entry" | "plain_english_form" | "json_form" | "template_select" | "workspace"
   const [phase, setPhase] = useState("entry");
   const [loading, setLoading] = useState(false);
+  const [startingTemplateKey, setStartingTemplateKey] = useState(null);
+  const [selectedTemplateKey, setSelectedTemplateKey] = useState(null);
   const [errorMsg, setErrorMsg] = useState("");
 
   // ── Plain English Form ────────────────────────────────────────────────
@@ -84,7 +86,7 @@ export default function AgentBuilderWorkspace({ onClose, onAgentPublished }) {
     prompt: "",
     business_objective: "",
     instructions: "",
-    model: "meta-llama/Llama-3.3-70B-Instruct",
+    model: "openai/gpt-oss-120b",
   });
 
   // ── JSON Form ─────────────────────────────────────────────────────────
@@ -94,6 +96,7 @@ export default function AgentBuilderWorkspace({ onClose, onAgentPublished }) {
 
   // ── 3-Panel Workspace Session State ───────────────────────────────────
   const [session, setSession] = useState(null);
+  const [savedSessions, setSavedSessions] = useState([]);
   const [activeWorkspaceTab, setActiveWorkspaceTab] = useState("center"); // mobile: "plan" | "center" | "chat"
 
   // ── Center Panel Interruption Form Data ────────────────────────────────
@@ -107,13 +110,33 @@ export default function AgentBuilderWorkspace({ onClose, onAgentPublished }) {
 
   // ── Integration Catalog ───────────────────────────────────────────────
   const [integrationsCatalog, setIntegrationsCatalog] = useState([]);
-  const [selectedProviderKey, setSelectedProviderKey] = useState("zendesk");
 
   useEffect(() => {
     operonApi.integrations.getCatalog?.()
       .then((data) => setIntegrationsCatalog(data || []))
       .catch(() => {});
   }, []);
+
+  useEffect(() => {
+    if (phase !== "entry") return;
+    operonApi.builder.listSessions?.()
+      .then((items) => setSavedSessions((items || []).filter((item) => item.status !== "published")))
+      .catch(() => {});
+  }, [phase]);
+
+  useEffect(() => {
+    if (!session?.thread_id || !["queued", "generating"].includes(session.status)) return undefined;
+    let active = true;
+    const timer = setInterval(async () => {
+      try {
+        const latest = await operonApi.builder.getSession(session.thread_id);
+        if (active) setSession(latest);
+      } catch (_) {
+        // The saved session remains available to recover after a temporary disconnect.
+      }
+    }, 2000);
+    return () => { active = false; clearInterval(timer); };
+  }, [session?.thread_id, session?.status]);
 
   useEffect(() => {
     chatBottomRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -174,6 +197,7 @@ export default function AgentBuilderWorkspace({ onClose, onAgentPublished }) {
   };
 
   const handleStartTemplate = async (templateKey) => {
+    setStartingTemplateKey(templateKey);
     setLoading(true);
     setErrorMsg("");
     try {
@@ -187,18 +211,48 @@ export default function AgentBuilderWorkspace({ onClose, onAgentPublished }) {
     } catch (err) {
       setErrorMsg(err.message || "Failed to initialize template workflow.");
     } finally {
+      setStartingTemplateKey(null);
+      setLoading(false);
+    }
+  };
+
+  const handleRestoreSession = async (threadId) => {
+    setLoading(true);
+    setErrorMsg("");
+    try {
+      const restored = await operonApi.builder.getSession(threadId);
+      setSession(restored);
+      setPhase("workspace");
+    } catch (err) {
+      setErrorMsg(err.message || "Could not restore this agent setup.");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleRetryGeneration = async () => {
+    if (!session?.thread_id) return;
+    setLoading(true);
+    try {
+      setSession(await operonApi.builder.retry(session.thread_id));
+    } catch (err) {
+      setErrorMsg(err.message || "Could not restart agent generation.");
+    } finally {
       setLoading(false);
     }
   };
 
   // ── Resume Node Handler (User clicks Done) ─────────────────────────────
-  const handleDoneStep = async () => {
+  const handleDoneStep = async (actionType = "submit") => {
+    // React passes the click event to a handler used directly as onClick.
+    // Never send that DOM event in the JSON request body.
+    const submittedAction = typeof actionType === "string" ? actionType : "submit";
     if (!session?.thread_id) return;
     setSubmittingStep(true);
     setErrorMsg("");
     try {
       const res = await operonApi.builder.resume(session.thread_id, {
-        action_type: "submit",
+        action_type: submittedAction,
         submitted_data: interruptionFormData,
       });
       setSession(res);
@@ -257,6 +311,7 @@ export default function AgentBuilderWorkspace({ onClose, onAgentPublished }) {
             </div>
             <div>
               <h1 className="text-base font-bold text-slate-900 flex items-center gap-2">
+                <span>{TEMPLATES.find((template) => template.key === selectedTemplateKey)?.name || "Operon Agent Builder"}</span>
                 <span>Operon Agent Builder</span>
                 {session && (
                   <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-blue-50 text-blue-700 border border-blue-200">
@@ -273,7 +328,10 @@ export default function AgentBuilderWorkspace({ onClose, onAgentPublished }) {
           <div className="flex items-center gap-2">
             {phase !== "entry" && phase !== "workspace" && (
               <button
-                onClick={() => setPhase("entry")}
+                onClick={() => {
+                  setSelectedTemplateKey(null);
+                  setPhase("entry");
+                }}
                 className="px-3 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition"
               >
                 Change Method
@@ -309,6 +367,25 @@ export default function AgentBuilderWorkspace({ onClose, onAgentPublished }) {
                 Choose a preconfigured enterprise archetype, describe your requirements in plain English, or supply a structured JSON specification.
               </p>
             </div>
+
+            {savedSessions.length > 0 && (
+              <div className="max-w-4xl mx-auto w-full mb-6 p-4 rounded-2xl border border-blue-200 bg-blue-50">
+                <div className="text-xs font-bold text-blue-900 mb-2">Resume a saved agent setup</div>
+                <div className="space-y-2">
+                  {savedSessions.slice(0, 3).map((saved) => (
+                    <div key={saved.thread_id} className="flex items-center justify-between gap-3 bg-white rounded-xl px-3 py-2 border border-blue-100">
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-slate-800 truncate">{saved.agent_spec?.name || saved.pending_interruption?.title || "Agent setup"}</div>
+                        <div className="text-[11px] text-slate-500">{saved.status === "failed" ? "Needs a retry" : saved.status === "queued" || saved.status === "generating" ? "Plan generation in progress" : `Step: ${saved.current_step}`}</div>
+                      </div>
+                      <button onClick={() => handleRestoreSession(saved.thread_id)} disabled={loading} className="shrink-0 px-3 py-1.5 rounded-lg bg-blue-600 text-white text-xs font-semibold disabled:opacity-50">
+                        Resume setup
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
 
             <div className="max-w-4xl mx-auto w-full grid grid-cols-1 md:grid-cols-2 gap-6">
               {/* Option A: Use a Template */}
@@ -370,7 +447,10 @@ export default function AgentBuilderWorkspace({ onClose, onAgentPublished }) {
             <div className="max-w-5xl mx-auto">
               <div className="mb-6">
                 <button
-                  onClick={() => setPhase("entry")}
+                  onClick={() => {
+                    setSelectedTemplateKey(null);
+                    setPhase("entry");
+                  }}
                   className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-600 hover:text-slate-900 mb-3"
                 >
                   <ArrowLeft className="w-4 h-4" /> Back
@@ -383,8 +463,9 @@ export default function AgentBuilderWorkspace({ onClose, onAgentPublished }) {
                 {TEMPLATES.map((tmpl) => (
                   <div
                     key={tmpl.key}
-                    onClick={() => handleStartTemplate(tmpl.key)}
-                    className="bg-white rounded-2xl border-2 border-slate-200 hover:border-blue-600 p-6 flex flex-col justify-between shadow-xs hover:shadow-md transition cursor-pointer"
+                    onClick={() => !loading && handleStartTemplate(tmpl.key)}
+                    aria-busy={startingTemplateKey === tmpl.key}
+                    className={`bg-white rounded-2xl border-2 border-slate-200 hover:border-blue-600 p-6 flex flex-col justify-between shadow-xs hover:shadow-md transition ${loading ? "cursor-wait" : "cursor-pointer"}`}
                   >
                     <div>
                       <div className="flex items-center justify-between mb-3">
@@ -497,8 +578,8 @@ export default function AgentBuilderWorkspace({ onClose, onAgentPublished }) {
                     onChange={(e) => setPeForm({ ...peForm, model: e.target.value })}
                     className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 focus:outline-none focus:ring-2 focus:ring-blue-500 bg-white"
                   >
-                    <option value="meta-llama/Llama-3.3-70B-Instruct">Llama 3.3 70B Instruct (Hugging Face)</option>
-                    <option value="deepseek-ai/DeepSeek-R1-Distill-Qwen-32B">DeepSeek R1 Distill Qwen 32B (Hugging Face)</option>
+                    <option value="openai/gpt-oss-120b">GPT OSS 120B (Groq)</option>
+                    <option value="openai/gpt-oss-20b">GPT OSS 20B (Groq)</option>
                   </select>
                 </div>
               </div>
@@ -622,7 +703,7 @@ export default function AgentBuilderWorkspace({ onClose, onAgentPublished }) {
               </button>
             </div>
 
-            <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 min-h-0 overflow-hidden">
+              <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 min-h-0 overflow-hidden">
 
               {/* ── LEFT PANEL (28% width / col-span-3): Workflow Plan ────── */}
               <div className={`lg:col-span-3 border-r border-slate-200 bg-white p-5 flex flex-col justify-between overflow-y-auto ${activeWorkspaceTab === "plan" ? "block" : "hidden lg:flex"}`}>
@@ -636,9 +717,10 @@ export default function AgentBuilderWorkspace({ onClose, onAgentPublished }) {
 
                   <div className="space-y-3">
                     {session.plan_steps?.map((step, idx) => {
-                      const isCompleted = step.status === "completed";
+                      const isCompleted = step.status === "completed" || step.status === "skipped";
                       const isRunning = step.status === "running";
                       const isWaiting = step.status === "waiting_for_input";
+                      const isOptional = step.status === "optional";
                       return (
                         <div
                           key={step.id}
@@ -647,6 +729,8 @@ export default function AgentBuilderWorkspace({ onClose, onAgentPublished }) {
                               ? "bg-blue-50 border-blue-300 text-blue-900 shadow-xs"
                               : isWaiting
                               ? "bg-amber-50 border-amber-300 text-amber-900"
+                              : isOptional
+                              ? "bg-indigo-50 border-indigo-200 text-indigo-800"
                               : isCompleted
                               ? "bg-slate-50 border-slate-200 text-slate-700"
                               : "bg-white border-slate-200 text-slate-400"
@@ -662,6 +746,7 @@ export default function AgentBuilderWorkspace({ onClose, onAgentPublished }) {
                             {isCompleted && <CheckCircle2 className="w-4 h-4 text-emerald-600" />}
                             {isRunning && <RotateCw className="w-3.5 h-3.5 text-blue-600 animate-spin" />}
                             {isWaiting && <Clock className="w-3.5 h-3.5 text-amber-600 animate-pulse" />}
+                            {isOptional && <span className="text-[9px] uppercase tracking-wide font-bold">Optional</span>}
                           </div>
                           <p className="text-[11px] opacity-80 leading-snug">{step.description}</p>
                         </div>
@@ -678,6 +763,20 @@ export default function AgentBuilderWorkspace({ onClose, onAgentPublished }) {
 
               {/* ── CENTER PANEL (col-span-6): Current Stage Interaction ───── */}
               <div className={`lg:col-span-6 bg-slate-50 p-6 flex flex-col justify-between overflow-y-auto ${activeWorkspaceTab === "center" ? "block" : "hidden lg:flex"}`}>
+                {session.status === "queued" || session.status === "generating" ? (
+                  <div className="h-full min-h-64 flex flex-col items-center justify-center text-center bg-white p-8 rounded-2xl border border-slate-200">
+                    <RotateCw className="w-8 h-8 text-blue-600 animate-spin mb-4" />
+                    <h3 className="text-base font-bold text-slate-900">Your request is safely queued</h3>
+                    <p className="max-w-md text-xs text-slate-600 mt-2">Operon is generating your agent plan in the background. You can close this window or sign out; your saved setup will be here when you return.</p>
+                  </div>
+                ) : session.status === "failed" ? (
+                  <div className="h-full min-h-64 flex flex-col items-center justify-center text-center bg-white p-8 rounded-2xl border border-rose-200">
+                    <AlertCircle className="w-8 h-8 text-rose-600 mb-4" />
+                    <h3 className="text-base font-bold text-slate-900">Your request is saved</h3>
+                    <p className="max-w-md text-xs text-slate-600 mt-2">{session.pending_interruption?.description || "Generation stopped before the plan was ready. Restart it to continue."}</p>
+                    <button onClick={handleRetryGeneration} disabled={loading} className="mt-4 px-4 py-2 rounded-lg bg-blue-600 text-white text-xs font-semibold disabled:opacity-50">{loading ? "Restarting…" : "Retry generation"}</button>
+                  </div>
+                ) : <>
                 <div className="space-y-5">
 
                   {/* Stage Header */}
@@ -697,55 +796,16 @@ export default function AgentBuilderWorkspace({ onClose, onAgentPublished }) {
                   {session.current_step === "integrations" && (
                     <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-xs space-y-4">
                       <div className="flex items-center justify-between pb-3 border-b border-slate-100">
-                        <span className="text-xs font-bold text-slate-800">Select Integration Provider to Configure</span>
-                        <span className="text-[11px] text-slate-500">Credentials stored in encrypted vault</span>
+                        <span className="text-xs font-bold text-slate-800">Recommended for this agent</span>
+                        <span className="text-[11px] text-slate-500">Optional</span>
                       </div>
-
-                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                        {integrationsCatalog.slice(0, 4).map((p) => (
-                          <button
-                            key={p.key}
-                            type="button"
-                            onClick={() => setSelectedProviderKey(p.key)}
-                            className={`p-2.5 rounded-xl border text-xs font-semibold text-center transition ${
-                              selectedProviderKey === p.key
-                                ? "bg-blue-50 border-blue-600 text-blue-700"
-                                : "bg-white border-slate-200 text-slate-700 hover:border-slate-300"
-                            }`}
-                          >
-                            {p.name}
-                          </button>
+                      <div className="flex flex-wrap gap-2">
+                        {(session.pending_interruption?.needed_integrations || []).map((key) => (
+                          <span key={key} className="px-2.5 py-1 rounded-lg bg-slate-100 text-slate-700 text-xs font-medium">{integrationsCatalog.find((item) => item.key === key)?.name || key}</span>
                         ))}
+                        {!(session.pending_interruption?.needed_integrations || []).length && <span className="text-xs text-slate-500">No specific integrations were recommended.</span>}
                       </div>
-
-                      {/* Provider Specific Form */}
-                      {(() => {
-                        const provider = integrationsCatalog.find((p) => p.key === selectedProviderKey) || integrationsCatalog[0];
-                        if (!provider) return null;
-                        return (
-                          <div className="p-4 bg-slate-50 rounded-xl border border-slate-200 space-y-3">
-                            <span className="text-xs font-bold text-slate-800 block">
-                              Configure {provider.name} Connection
-                            </span>
-                            {provider.fields?.map((f) => (
-                              <div key={f.key}>
-                                <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                                  {f.label} {f.required && <span className="text-rose-500">*</span>}
-                                </label>
-                                <input
-                                  type={f.type}
-                                  placeholder={f.placeholder}
-                                  value={interruptionFormData[f.key] || ""}
-                                  onChange={(e) =>
-                                    setInterruptionFormData({ ...interruptionFormData, [f.key]: e.target.value })
-                                  }
-                                  className="w-full px-3 py-2 text-xs rounded-lg border border-slate-300 focus:outline-none focus:ring-2 focus:ring-blue-500 bg-white"
-                                />
-                              </div>
-                            ))}
-                          </div>
-                        );
-                      })()}
+                      <p className="text-xs text-slate-600">You can continue without integrations and connect these or other providers later from the Integrations area.</p>
                     </div>
                   )}
 
@@ -853,6 +913,8 @@ export default function AgentBuilderWorkspace({ onClose, onAgentPublished }) {
                   <span className="text-xs text-slate-500">
                     {session.current_step === "ready"
                       ? "Configuration ready for production deployment."
+                      : session.current_step === "integrations"
+                      ? "Integrations are recommended, but you can add them after creating the agent."
                       : "Complete the stage fields above and click Done to advance."}
                   </span>
 
@@ -866,9 +928,14 @@ export default function AgentBuilderWorkspace({ onClose, onAgentPublished }) {
                       <ShieldCheck className="w-4 h-4" />
                       <span>Publish Agent</span>
                     </button>
+                  ) : session.current_step === "integrations" ? (
+                    <div className="flex gap-2">
+                      <button onClick={() => handleDoneStep("skip")} disabled={submittingStep} className="px-4 py-2.5 rounded-xl border border-slate-300 text-slate-700 text-xs font-bold disabled:opacity-50">Skip for now</button>
+                      <button onClick={() => handleDoneStep("submit")} disabled={submittingStep} className="px-4 py-2.5 rounded-xl bg-blue-600 text-white text-xs font-bold disabled:opacity-50">Continue</button>
+                    </div>
                   ) : (
                     <button
-                      onClick={handleDoneStep}
+                      onClick={() => handleDoneStep("submit")}
                       disabled={submittingStep}
                       className="px-6 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold shadow-xs flex items-center gap-2 transition"
                     >
@@ -878,6 +945,7 @@ export default function AgentBuilderWorkspace({ onClose, onAgentPublished }) {
                     </button>
                   )}
                 </div>
+                </>}
               </div>
 
               {/* ── RIGHT PANEL (28% width / col-span-3): Chat with Operon ─── */}
@@ -935,3 +1003,4 @@ export default function AgentBuilderWorkspace({ onClose, onAgentPublished }) {
     </div>
   );
 }
+

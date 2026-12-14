@@ -144,6 +144,11 @@ export const operonApi = {
     getSupportedModels:()        => operonRequest('/api/v1/agents/models/supported'),
     createAgent:       (data)    => operonRequest('/api/v1/agents', { method: 'POST', body: data }),
     getAgentDetails:   (id)      => operonRequest(`/api/v1/agents/${id}`),
+    getAgentApiKeys:   (id)      => operonRequest(`/api/v1/agents/${id}/api-keys`),
+    createAgentApiKey: (id, data)=> operonRequest(`/api/v1/agents/${id}/api-keys`, { method: 'POST', body: data }),
+    revokeAgentApiKey: (id, keyId) => operonRequest(`/api/v1/agents/${id}/api-keys/${keyId}`, { method: 'DELETE' }),
+    getAgentApiUsage:  (id)      => operonRequest(`/api/v1/agents/${id}/api-usage`),
+    previewAgent:      (id, data)=> operonRequest(`/api/v1/agents/${id}/preview`, { method: 'POST', body: data }),
     getReadiness:      (id)      => operonRequest(`/api/v1/agents/${id}/readiness`),
     updateAgent:       (id, data)=> operonRequest(`/api/v1/agents/${id}`, { method: 'PUT', body: data }),
     activateAgent:     (id)      => operonRequest(`/api/v1/agents/${id}/activate`, { method: 'POST' }),
@@ -159,8 +164,10 @@ export const operonApi = {
   // Interactive Resumable Agent Builder (LangGraph HITL)
   builder: {
     start:       (data)    => operonRequest('/api/v1/agents/builder/start', { method: 'POST', body: data }),
+    listSessions: ()         => operonRequest('/api/v1/agents/builder/sessions'),
     getSession:  (threadId)=> operonRequest(`/api/v1/agents/builder/session/${threadId}`),
     resume:      (threadId, data) => operonRequest(`/api/v1/agents/builder/session/${threadId}/resume`, { method: 'POST', body: data }),
+    retry:       (threadId)=> operonRequest(`/api/v1/agents/builder/session/${threadId}/retry`, { method: 'POST' }),
     chat:        (threadId, message) => operonRequest(`/api/v1/agents/builder/session/${threadId}/chat`, { method: 'POST', body: { message } }),
     publish:     (threadId)=> operonRequest(`/api/v1/agents/builder/session/${threadId}/publish`, { method: 'POST' }),
   },
@@ -200,6 +207,8 @@ export const operonApi = {
   // Tool Registry & Model Context Protocol (MCP)
   toolsAndMcp: {
     getTools:         (cat)      => operonRequest(`/api/v1/mcp/tools${cat ? `?category=${cat}` : ''}`),
+    getCustomTools:   (agentId)  => operonRequest(`/api/v1/mcp/tools/custom?agent_id=${encodeURIComponent(agentId)}`),
+    createCustomTool: (data)    => operonRequest('/api/v1/mcp/tools/custom', { method: 'POST', body: data }),
     requestTool:      (data)     => operonRequest('/api/v1/mcp/tools/request',   { method: 'POST', body: data }),
     getToolRequests:  ()         => operonRequest('/api/v1/mcp/tools/requests'),
     getMcpServers:    ()         => operonRequest('/api/v1/mcp/servers'),

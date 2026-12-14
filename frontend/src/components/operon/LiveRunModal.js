@@ -12,6 +12,7 @@ const STEP_STATUS_CONFIG = {
   running:   { icon: Loader2,      color: "text-cyan-500 dark:text-cyan-400",       line: "bg-cyan-300 dark:bg-cyan-500/30" },
   pending:   { icon: Clock,        color: "text-slate-400 dark:text-gray-500",      line: "bg-slate-300 dark:bg-slate-700" },
   skipped:   { icon: ChevronRight, color: "text-slate-400 dark:text-gray-500",      line: "bg-slate-300 dark:bg-slate-700" },
+  paused:    { icon: AlertTriangle,color: "text-amber-500 dark:text-amber-400",      line: "bg-amber-300 dark:bg-amber-500/30" },
 };
 
 function StepRow({ step, index, isLast }) {
@@ -19,6 +20,7 @@ function StepRow({ step, index, isLast }) {
   const cfg = STEP_STATUS_CONFIG[step.status] || STEP_STATUS_CONFIG.pending;
   const Icon = cfg.icon;
   const isRunning = step.status === "running";
+  const payload = step.payload || ((step.input_state || step.output_state) ? { input: step.input_state, output: step.output_state } : null);
 
   return (
     <div className="flex gap-3">
@@ -37,8 +39,8 @@ function StepRow({ step, index, isLast }) {
       {/* Step content */}
       <div className="flex-1 pb-4">
         <div
-          className={`flex items-start justify-between cursor-pointer ${step.payload ? "hover:opacity-80" : ""}`}
-          onClick={() => step.payload && setExpanded(!expanded)}
+          className={`flex items-start justify-between cursor-pointer ${payload ? "hover:opacity-80" : ""}`}
+          onClick={() => payload && setExpanded(!expanded)}
         >
           <div>
             <p className={`text-sm sm:text-base font-semibold ${
@@ -51,7 +53,7 @@ function StepRow({ step, index, isLast }) {
               {step.tool_name && <span className="ml-2 font-mono text-slate-600 dark:text-gray-400">{step.tool_name}</span>}
             </p>
           </div>
-          {step.payload && (
+          {payload && (
             <button className="text-slate-400 hover:text-slate-600 dark:hover:text-gray-200 mt-0.5 flex-shrink-0">
               {expanded ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
             </button>
@@ -59,14 +61,14 @@ function StepRow({ step, index, isLast }) {
         </div>
 
         {/* Payload Inspector */}
-        {expanded && step.payload && (
+        {expanded && payload && (
           <div className="mt-3 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
             <div className="flex items-center gap-2 px-3 py-2 border-b border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900/60">
               <Code2 className="w-3.5 h-3.5 text-slate-500 dark:text-gray-400" />
               <span className="text-xs font-mono text-slate-600 dark:text-gray-400">Payload</span>
             </div>
             <pre className="p-3 text-xs font-mono text-emerald-600 dark:text-emerald-400 overflow-auto max-h-48 leading-relaxed">
-              {JSON.stringify(step.payload, null, 2)}
+              {JSON.stringify(payload, null, 2)}
             </pre>
           </div>
         )}
@@ -101,7 +103,7 @@ export default function LiveRunModal({ run, onClose }) {
             const data = JSON.parse(evt.data);
             if (data.type === "step") {
               setLiveSteps(prev => {
-                const idx = prev.findIndex(s => s.name === data.name);
+                const idx = prev.findIndex(s => (s.id && s.id === data.id) || (s.name || s.step_name) === data.name);
                 if (idx >= 0) {
                   const next = [...prev];
                   next[idx] = { ...next[idx], ...data };
