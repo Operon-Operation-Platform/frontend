@@ -1,5 +1,5 @@
 const isGitHubPages = process.env.GITHUB_PAGES === 'true';
-const githubPagesBasePath = process.env.NEXT_PUBLIC_BASE_PATH || '/novora-frontend';
+const githubPagesBasePath = process.env.NEXT_PUBLIC_BASE_PATH || '/frontend';
 
 const nextConfig = {
   // GitHub Pages serves this project from its repository subpath.
