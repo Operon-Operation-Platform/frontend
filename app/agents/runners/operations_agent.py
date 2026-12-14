@@ -13,6 +13,7 @@ from database.postgres.database import get_db_ctx
 from database.postgres.models import AgentRun, ExecutionStep, Approval, AgentTask
 from services.llm_provider import DEFAULT_MODEL, generate_chat_response
 from services.tool_registry import tool_registry
+from services.media_review import review_uploaded_media
 
 logger = logging.getLogger("operon.operations_agent")
 
@@ -31,17 +32,23 @@ class OperonOperationsAgentRunner:
         severity = payload.get("severity", "").strip().upper()
 
         with get_db_ctx() as db:
-            run = AgentRun(
-                id=run_id,
-                organization_id=org_id,
-                agent_id=agent_id,
-                version_id=context.version_id,
-                status="running",
-                trigger_type="webhook",
-                input_payload=payload,
-            )
-            db.add(run)
+            run = db.query(AgentRun).filter(AgentRun.id == run_id).first()
+            if not run:
+                run = AgentRun(
+                    id=run_id,
+                    organization_id=org_id,
+                    agent_id=agent_id,
+                    version_id=context.version_id,
+                    status="running",
+                    trigger_type="webhook",
+                    input_payload=payload,
+                )
+                db.add(run)
+            else:
+                run.status = "running"
             db.commit()
+
+        media_review = await review_uploaded_media(run_id, payload)
 
         # Step 1: Alert Triage & Root Cause Analysis
         step_started = time.perf_counter()
@@ -94,11 +101,14 @@ class OperonOperationsAgentRunner:
                         "content": (
                             f"Alert: {alert_name or 'Not provided'}\nService: {service or 'Not provided'}\n"
                             f"Severity: {severity or 'Not provided'}\nLog sample: {log_sample or 'Not provided'}\n"
+                            f"Reviewed media: {media_review or 'No media attached.'}\n"
                             f"Relevant runbook results: {runbook_res.get('result', {})}"
                         ),
                     },
                 ],
                 model=(context.model_config_settings or {}).get("model") or DEFAULT_MODEL,
+                tool_definitions=tool_registry.get_model_tool_definitions(context),
+                tool_executor=lambda slug, arguments: tool_registry.execute_tool(context, slug, arguments),
             )
         except Exception:
             cls._record_step(run_id, "Incident Analysis", "failed", (time.perf_counter() - step_started) * 1000)

@@ -8,11 +8,17 @@ import asyncio
 import json
 import logging
 import re
+import ipaddress
+import socket
+from urllib.parse import urlsplit
 from typing import Any, Callable, Dict, List, Optional
+import httpx
 from agents.context import TenantContext
 from mcp_servers.mcp_client import MCPClient
 from database.postgres.database import get_db_ctx
-from database.postgres.models import Agent, AgentTask, KnowledgeIndex
+from database.postgres.models import Agent, AgentTask, ExecutionStep, KnowledgeIndex
+from services.secret_vault import decrypt_credentials
+from services.external_db import query_external_database
 
 logger = logging.getLogger("operon.tool_registry")
 
@@ -69,6 +75,35 @@ class ToolRegistry:
             tools = [t for t in tools if t.category == category]
         return [t.to_dict() for t in tools]
 
+    def get_model_tool_definitions(self, context: TenantContext) -> List[Dict[str, Any]]:
+        """Return all tool definitions (built-in, DB, KB, MCP, custom) bound to this agent run."""
+        definitions: List[Dict[str, Any]] = [
+            tool for tool in context.custom_tools if context.is_tool_allowed(tool.get("slug", ""))
+        ]
+
+        connected_sources = [ds for ds in context.data_sources if ds.get("connection_ref")]
+        if connected_sources and context.is_tool_allowed("query_approved_database"):
+            db_tool = self._tools.get("query_approved_database")
+            if db_tool:
+                source_summaries = []
+                for ds in connected_sources:
+                    cfg = ds.get("schema_config") or {}
+                    tables = cfg.get("allowlisted_tables") or cfg.get("discovered_tables") or []
+                    tables_str = ", ".join(tables) if tables else "configured tables"
+                    source_summaries.append(f"{ds.get('name')} ({ds.get('source_type')}: {tables_str})")
+                tool_dict = db_tool.to_dict()
+                tool_dict["description"] = (
+                    f"{db_tool.description} Connected sources: {'; '.join(source_summaries)}."
+                )
+                definitions.append(tool_dict)
+
+        if context.is_tool_allowed("search_knowledge"):
+            kb_tool = self._tools.get("search_knowledge")
+            if kb_tool:
+                definitions.append(kb_tool.to_dict())
+
+        return definitions
+
     async def execute_tool(
         self,
         context: TenantContext,
@@ -76,9 +111,51 @@ class ToolRegistry:
         parameters: Dict[str, Any],
         bypass_approval_check: bool = False,
     ) -> Dict[str, Any]:
-        """
-        Execute tool with strict tenant verification, approval gating, and audit trail.
-        """
+        """Execute a tool and persist its arguments/result as a run trace event."""
+        started = asyncio.get_running_loop().time()
+        step_id = None
+        try:
+            with get_db_ctx() as db:
+                step = ExecutionStep(
+                    run_id=context.run_id,
+                    step_name=f"Tool call: {slug}",
+                    status="running",
+                    input_state=parameters,
+                )
+                db.add(step)
+                db.commit()
+                step_id = step.id
+        except Exception:
+            logger.exception("Could not record start of tool call %s", slug)
+
+        try:
+            result = await self._execute_tool_impl(context, slug, parameters, bypass_approval_check)
+        except Exception as exc:
+            result = {"success": False, "status": "FAILED", "tool": slug, "error": str(exc)}
+
+        try:
+            with get_db_ctx() as db:
+                step = db.query(ExecutionStep).filter(ExecutionStep.id == step_id).first() if step_id else None
+                if step:
+                    if result.get("status") == "WAITING_FOR_APPROVAL":
+                        step.status = "paused"
+                    else:
+                        step.status = "completed" if result.get("success") else "failed"
+                    step.output_state = json.loads(json.dumps(result, ensure_ascii=False, default=str))
+                    step.duration_ms = (asyncio.get_running_loop().time() - started) * 1000
+                    db.commit()
+        except Exception:
+            logger.exception("Could not record result of tool call %s", slug)
+        return result
+
+    async def _execute_tool_impl(
+        self,
+        context: TenantContext,
+        slug: str,
+        parameters: Dict[str, Any],
+        bypass_approval_check: bool = False,
+    ) -> Dict[str, Any]:
+        """Execute with tenant permissions, approval gating, and audit trail."""
         # 1. Enforce Tenant Tool Permissions
         if not context.is_tool_allowed(slug):
             logger.warning(f"Tenant {context.organization_id} denied tool '{slug}' (not in allowed_tools)")
@@ -93,6 +170,9 @@ class ToolRegistry:
 
         tool = self._tools.get(slug)
         if not tool:
+            custom_tool = next((item for item in context.custom_tools if item.get("slug") == slug), None)
+            if custom_tool:
+                return await self._execute_custom_tool(context, custom_tool, parameters)
             return {
                 "success": False,
                 "error": f"Tool '{slug}' not found in registry.",
@@ -127,6 +207,41 @@ class ToolRegistry:
                 "error": str(e),
             }
 
+    async def _execute_custom_tool(self, context: TenantContext, tool: Dict[str, Any], parameters: Dict[str, Any]) -> Dict[str, Any]:
+        if not context.is_tool_allowed(tool.get("slug", "")):
+            return {"success": False, "error": "This custom tool is not bound to this agent."}
+        url = str(tool.get("endpoint_url") or "")
+        parsed = urlsplit(url)
+        if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+            return {"success": False, "error": "Custom tool endpoints must use a public HTTPS URL."}
+        try:
+            addresses = {ipaddress.ip_address(result[4][0]) for result in socket.getaddrinfo(parsed.hostname, parsed.port or 443, type=socket.SOCK_STREAM)}
+            if not addresses or any(not address.is_global for address in addresses):
+                return {"success": False, "error": "Custom tool endpoints cannot resolve to private or local network addresses."}
+        except Exception:
+            return {"success": False, "error": "Could not validate the custom tool endpoint host."}
+        headers = {"Content-Type": "application/json"}
+        ciphertext = tool.get("encrypted_auth_token")
+        if ciphertext:
+            token = decrypt_credentials(ciphertext).get("token")
+            if token:
+                header_name = str(tool.get("auth_header") or "Authorization")
+                if not header_name.replace("-", "").isalnum() or header_name.lower() in {"host", "content-length", "connection"}:
+                    return {"success": False, "error": "The custom tool authentication header is invalid."}
+                headers[header_name] = token
+        try:
+            async with httpx.AsyncClient(timeout=20, follow_redirects=False) as client:
+                response = await client.request(str(tool.get("method") or "POST"), url, json=parameters, headers=headers)
+            response.raise_for_status()
+            try:
+                result = response.json()
+            except ValueError:
+                result = {"text": response.text[:8000]}
+            return {"success": True, "status": "COMPLETED", "tool": tool.get("slug"), "result": result}
+        except Exception as exc:
+            logger.warning("Custom tool %s call failed: %s", tool.get("slug"), exc)
+            return {"success": False, "status": "FAILED", "tool": tool.get("slug"), "error": "The custom tool endpoint call failed."}
+
     async def _execute_mcp_tool(
         self, context: TenantContext, slug: str, parameters: Dict[str, Any]
     ) -> Dict[str, Any]:
@@ -157,6 +272,15 @@ class ToolRegistry:
             server_url=target_server["server_url"],
             auth_token=target_server.get("auth_token"),
         )
+        try:
+            await client.initialize()
+        except Exception as exc:
+            return {
+                "success": False,
+                "status": "FAILED",
+                "tool": slug,
+                "error": f"Could not initialize the connected MCP server: {exc}",
+            }
         call_res = await client.call_tool(tool_name=tool_name, arguments=parameters)
         return {
             "success": not call_res.isError,
@@ -208,7 +332,7 @@ class ToolRegistry:
                 },
                 handler=self._tool_query_database,
                 requires_approval=False,
-                available=False,
+                available=True,
             )
         )
 
@@ -386,14 +510,19 @@ class ToolRegistry:
         terms = {term.lower() for term in re.findall(r"[\w'-]+", query) if len(term) > 1}
         scored = []
         with get_db_ctx() as db:
-            indexes = (
-                db.query(KnowledgeIndex)
-                .filter(KnowledgeIndex.organization_id == context.organization_id)
-                .filter((KnowledgeIndex.agent_id == context.agent_id) | (KnowledgeIndex.agent_id.is_(None)))
-                .all()
-            )
+            index_query = db.query(KnowledgeIndex).filter(KnowledgeIndex.organization_id == context.organization_id)
+            selected_index_ids = (context.model_config_settings or {}).get("knowledge_index_ids")
+            if isinstance(selected_index_ids, list):
+                index_query = index_query.filter(KnowledgeIndex.id.in_(selected_index_ids)) if selected_index_ids else index_query.filter(KnowledgeIndex.id == "")
+            else:
+                index_query = index_query.filter((KnowledgeIndex.agent_id == context.agent_id) | (KnowledgeIndex.agent_id.is_(None)))
+            indexes = index_query.all()
             for index in indexes:
-                for doc in (index.config or {}).get("documents", []):
+                cfg = index.config or {}
+                docs = list(cfg.get("documents") or [])
+                if cfg.get("content"):
+                    docs.append({"title": cfg.get("filename") or index.name, "content": cfg["content"]})
+                for doc in docs:
                     if not isinstance(doc, dict):
                         continue
                     content = str(doc.get("content") or "")
@@ -415,19 +544,45 @@ class ToolRegistry:
         }
 
     async def _tool_query_database(self, context: TenantContext, params: Dict[str, Any]) -> Dict[str, Any]:
-        table = params.get("table", "")
-        filters = params.get("filters", {})
-        limit = min(params.get("limit", 10), 50)
+        table = str(params.get("table", "")).strip()
+        filters = params.get("filters") or {}
+        limit = min(int(params.get("limit", 10) or 10), 50)
+        source_name = params.get("source_name") or params.get("data_source_id")
 
-        # Security check: disallow unauthorized or dangerous table queries
-        forbidden_pattern = re.compile(r"(\bdrop\b|\bdelete\b|\bupdate\b|\binsert\b|\balter\b)", re.IGNORECASE)
-        if forbidden_pattern.search(table):
-            raise ValueError(f"Unsafe table name or query attempt detected: {table}")
+        if not table:
+            raise ValueError("A table name is required to query the database.")
 
-        source = next((item for item in context.data_sources if table in (item.get("schema_config") or {}).get("allowlisted_tables", [])), None)
-        if not source or not source.get("connection_ref"):
-            raise RuntimeError("No connected, allowlisted customer database is configured for this table.")
-        raise RuntimeError("The configured customer database adapter is unavailable; no query was run.")
+        connected = [item for item in context.data_sources if item.get("connection_ref")]
+        if not connected:
+            raise RuntimeError("No connected external database is configured for this agent.")
+
+        source = None
+        if source_name:
+            source = next(
+                (item for item in connected if item.get("id") == source_name or item.get("name") == source_name),
+                None,
+            )
+        if source is None:
+            source = next(
+                (item for item in connected if table in (item.get("schema_config") or {}).get("allowlisted_tables", [])),
+                None,
+            )
+        if source is None:
+            source = next(
+                (item for item in connected if not (item.get("schema_config") or {}).get("allowlisted_tables")),
+                None,
+            )
+        if not source:
+            raise RuntimeError(f"No connected, allowlisted customer database is configured for table '{table}'.")
+
+        return query_external_database(
+            source_type=source.get("source_type", "postgres"),
+            connection_ref=source["connection_ref"],
+            schema_config=source.get("schema_config"),
+            table=table,
+            filters=filters,
+            limit=limit,
+        )
 
     async def _tool_create_task(self, context: TenantContext, params: Dict[str, Any]) -> Dict[str, Any]:
         with get_db_ctx() as db:

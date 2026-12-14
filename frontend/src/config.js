@@ -19,5 +19,5 @@ const configuredApiUrl = isExampleApiUrl ? undefined : rawConfiguredApiUrl;
 const configuredApiHost = process.env.NEXT_PUBLIC_API_HOST?.trim();
 
 export const API_BASE_URL = configuredApiUrl ||
-    (configuredApiHost ? `https://${configuredApiHost}` : 'http://localhost:8000');
+    (configuredApiHost ? `https://${configuredApiHost}` : 'http://localhost:8001');
 export const USE_MOCK_DATA = false;

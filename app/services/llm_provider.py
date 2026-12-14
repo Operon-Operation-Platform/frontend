@@ -9,6 +9,7 @@ import logging
 import os
 import re
 from typing import Any, Dict, List, Optional
+import inspect
 
 from services.groq_provider import DEFAULT_GROQ_MODEL, get_groq_client, resolve_groq_model
 
@@ -34,21 +35,53 @@ async def generate_chat_response(
     model: str = DEFAULT_MODEL,
     temperature: float = 0.2,
     max_tokens: int = 1500,
+    tool_definitions: Optional[List[Dict[str, Any]]] = None,
+    tool_executor: Optional[Any] = None,
 ) -> str:
     """Generate a completion using the configured Groq model."""
     target_model = resolve_groq_model(model)
 
     try:
-        response = get_groq_client().chat.completions.create(
-            model=target_model,
-            messages=messages,
-            max_tokens=max_tokens,
-            temperature=temperature,
-        )
-        content = response.choices[0].message.content
-        if content and content.strip():
-            return content.strip()
-        raise RuntimeError("The configured model returned an empty response.")
+        active_messages = list(messages)
+        function_tools = [
+            {"type": "function", "function": {
+                "name": item["slug"],
+                "description": item.get("description", ""),
+                "parameters": item.get("parameters") or {"type": "object", "properties": {}},
+            }}
+            for item in (tool_definitions or []) if item.get("slug")
+        ]
+        for _ in range(5):
+            kwargs = {
+                "model": target_model,
+                "messages": active_messages,
+                "max_tokens": max_tokens,
+                "temperature": temperature,
+            }
+            if function_tools and tool_executor:
+                kwargs["tools"] = function_tools
+                kwargs["tool_choice"] = "auto"
+            response = get_groq_client().chat.completions.create(**kwargs)
+            message = response.choices[0].message
+            if not message.tool_calls:
+                if message.content and message.content.strip():
+                    return message.content.strip()
+                raise RuntimeError("The configured model returned an empty response.")
+            active_messages.append({
+                "role": "assistant",
+                "content": message.content or "",
+                "tool_calls": [call.model_dump(exclude_none=True) for call in message.tool_calls],
+            })
+            for call in message.tool_calls:
+                try:
+                    arguments = json.loads(call.function.arguments or "{}")
+                    result = tool_executor(call.function.name, arguments)
+                    if inspect.isawaitable(result):
+                        result = await result
+                except Exception as exc:
+                    result = {"success": False, "error": str(exc)}
+                active_messages.append({"role": "tool", "tool_call_id": call.id, "content": json.dumps(result, ensure_ascii=False, default=str)})
+        raise RuntimeError("The model exceeded the custom tool call limit.")
     except Exception as exc:
         logger.warning(f"Groq inference failed for model {target_model}: {exc}")
         raise RuntimeError(f"AI generation failed for model {target_model}.") from exc

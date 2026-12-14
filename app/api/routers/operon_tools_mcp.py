@@ -5,12 +5,16 @@ tool discovery, tool approvals, and native Operon MCP endpoint execution.
 """
 
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlsplit
 from fastapi import APIRouter, Depends, HTTPException, status, Request
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from database.postgres.database import get_db
 from database.postgres.models import (
+    Agent,
+    AgentVersion,
+    AgentTool,
     ToolDefinition,
     ToolRequest,
     MCPServer,
@@ -19,6 +23,7 @@ from database.postgres.models import (
 from api.routers.operon_auth import get_current_tenant_session
 from services.tool_registry import tool_registry
 from services.secret_vault import encrypt_credentials
+import uuid
 from mcp_servers.mcp_client import MCPClient
 from mcp_servers.operon_mcp_server import operon_mcp_server
 
@@ -48,6 +53,17 @@ class ToolApprovalPayload(BaseModel):
     permission_policy: Optional[Dict[str, Any]] = None
 
 
+class CreateCustomToolPayload(BaseModel):
+    agent_id: str
+    name: str
+    description: str
+    endpoint_url: str
+    method: str = "POST"
+    parameters: Dict[str, Any] = {"type": "object", "properties": {}}
+    auth_header: Optional[str] = None
+    auth_token: Optional[str] = None
+
+
 # -----------------------------------------------------------------------------
 # Endpoints
 # -----------------------------------------------------------------------------
@@ -56,6 +72,83 @@ class ToolApprovalPayload(BaseModel):
 def list_available_tools(category: Optional[str] = None):
     """Retrieve catalog of registered tools in the central Tool Registry."""
     return tool_registry.list_tools(category=category)
+
+
+@router.get("/tools/custom")
+def list_custom_tools(
+    agent_id: str,
+    session: Dict[str, Any] = Depends(get_current_tenant_session),
+    db: Session = Depends(get_db),
+):
+    org = session["organization"]
+    agent = db.query(Agent).filter(Agent.id == agent_id, Agent.organization_id == org.id).first()
+    if not agent:
+        raise HTTPException(status_code=404, detail="Agent not found")
+    rows = db.query(AgentTool).filter(AgentTool.agent_id == agent_id, AgentTool.enabled == True).all()
+    return [
+        {key: value for key, value in row.permission_policy["custom_tool"].items() if key != "encrypted_auth_token"} | {"slug": row.tool_slug}
+        for row in rows
+        if isinstance(row.permission_policy, dict) and isinstance(row.permission_policy.get("custom_tool"), dict)
+    ]
+
+
+@router.post("/tools/custom", status_code=status.HTTP_201_CREATED)
+def create_custom_tool(
+    payload: CreateCustomToolPayload,
+    session: Dict[str, Any] = Depends(get_current_tenant_session),
+    db: Session = Depends(get_db),
+):
+    org = session["organization"]
+    agent = db.query(Agent).filter(Agent.id == payload.agent_id, Agent.organization_id == org.id).first()
+    if not agent:
+        raise HTTPException(status_code=404, detail="Agent not found")
+    if payload.method.upper() not in {"POST", "PUT", "PATCH"}:
+        raise HTTPException(status_code=400, detail="Custom tool endpoints must use POST, PUT, or PATCH.")
+    parsed_url = urlsplit(payload.endpoint_url.strip())
+    if parsed_url.scheme != "https" or not parsed_url.hostname or parsed_url.username or parsed_url.password:
+        raise HTTPException(status_code=400, detail="Custom tool endpoints must be public HTTPS URLs.")
+    if not payload.parameters or payload.parameters.get("type") != "object":
+        raise HTTPException(status_code=400, detail="Tool parameters must be a JSON object schema.")
+    if not payload.name.strip() or not payload.description.strip():
+        raise HTTPException(status_code=400, detail="Tool name and description are required.")
+    auth_header = payload.auth_header or "Authorization"
+    if not auth_header.replace("-", "").isalnum() or auth_header.lower() in {"host", "content-length", "connection"}:
+        raise HTTPException(status_code=400, detail="Enter a valid authentication header name.")
+    slug = f"custom_{uuid.uuid4().hex[:16]}"
+    custom_tool = {
+        "name": payload.name.strip(),
+        "description": payload.description.strip(),
+        "endpoint_url": payload.endpoint_url.strip(),
+        "method": payload.method.upper(),
+        "parameters": payload.parameters,
+        "auth_header": auth_header,
+        "encrypted_auth_token": encrypt_credentials({"token": payload.auth_token}) if payload.auth_token else None,
+    }
+    row = AgentTool(
+        agent_id=agent.id,
+        tool_slug=slug,
+        enabled=True,
+        permission_policy={"custom_tool": custom_tool},
+    )
+    db.add(row)
+    latest = db.query(AgentVersion).filter(AgentVersion.agent_id == agent.id).order_by(AgentVersion.version_number.desc()).first()
+    if latest:
+        allowed = list(latest.allowed_actions or [])
+        if slug not in allowed:
+            allowed.append(slug)
+        version = AgentVersion(
+            agent_id=agent.id,
+            version_number=(latest.version_number or 0) + 1,
+            instructions=latest.instructions,
+            business_rules=latest.business_rules,
+            allowed_actions=allowed,
+            escalation_rules=latest.escalation_rules,
+            model_config_settings=latest.model_config_settings,
+        )
+        db.add(version)
+        agent.current_version_number = version.version_number
+    db.commit()
+    return {key: value for key, value in custom_tool.items() if key != "encrypted_auth_token"} | {"slug": slug}
 
 
 @router.post("/tools/request", status_code=status.HTTP_201_CREATED)
@@ -149,8 +242,23 @@ async def connect_mcp_server(
 
     # 1. Instantiate MCP Client and discover tools
     client = MCPClient(server_url=payload.server_url, auth_token=payload.auth_token)
-    await client.initialize()
-    discovered = await client.list_tools()
+    try:
+        await client.initialize()
+        discovered = await client.list_tools()
+    except Exception as exc:
+        message = str(exc)
+        if "HTTP 405" in message:
+            detail = (
+                "The MCP endpoint rejected this request (HTTP 405). Enter the server's MCP endpoint, "
+                "not a website or plugin page. For Supabase, use https://mcp.supabase.com/mcp."
+            )
+        elif "HTTP 401" in message or "HTTP 403" in message:
+            detail = "The MCP server requires authentication or rejected the token. Check the server auth token."
+        elif "Could not reach" in message:
+            detail = "Could not reach that MCP server. Check the URL and that the server is publicly reachable."
+        else:
+            detail = f"Could not connect to the MCP server: {message}"
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=detail) from exc
 
     # 2. Persist MCPServer record
     server = MCPServer(

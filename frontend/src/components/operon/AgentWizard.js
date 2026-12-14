@@ -62,6 +62,10 @@ export default function AgentWizard({ onClose, onAgentCreated, onCreated }) {
   const [retrievalMode, setRetrievalMode] = useState('hybrid');
   const [allowlistedTables, setAllowlistedTables] = useState('');
   const [readOnlyDb, setReadOnlyDb] = useState(true);
+  const [workspaceDataSources, setWorkspaceDataSources] = useState([]);
+  const [selectedDataSourceIds, setSelectedDataSourceIds] = useState([]);
+  const [workspaceKnowledgeIndexes, setWorkspaceKnowledgeIndexes] = useState([]);
+  const [selectedKnowledgeIds, setSelectedKnowledgeIds] = useState([]);
 
   // Tools & MCP state
   const [availableTools, setAvailableTools] = useState([]);
@@ -82,6 +86,8 @@ export default function AgentWizard({ onClose, onAgentCreated, onCreated }) {
         operonApi.agents.getTemplates(),
         operonApi.auth.getBranches(),
         operonApi.toolsAndMcp.getTools(),
+        operonApi.dataSources.getDataSources(),
+        operonApi.dataSources.getKnowledgeIndexes(),
     ]);
     const errors = [];
 
@@ -110,6 +116,13 @@ export default function AgentWizard({ onClose, onAgentCreated, onCreated }) {
       setAvailableTools(results[2].value || []);
     } else {
       errors.push(`Tools: ${results[2].reason?.message || 'Unable to load tools.'}`);
+    }
+
+    if (results[3]?.status === 'fulfilled') {
+      setWorkspaceDataSources(results[3].value || []);
+    }
+    if (results[4]?.status === 'fulfilled') {
+      setWorkspaceKnowledgeIndexes(results[4].value || []);
     }
     setMetadataErrors((current) => [
       ...current.filter((message) => message.startsWith('Integrations:')),
@@ -206,6 +219,8 @@ export default function AgentWizard({ onClose, onAgentCreated, onCreated }) {
           model: "llama-3-70b",
           temperature: 0.2,
           integration_keys: enabledIntegrations,
+          data_source_ids: selectedDataSourceIds,
+          knowledge_index_ids: selectedKnowledgeIds,
         },
         branch_ids: selectedBranch ? [selectedBranch] : [],
         status: status,
@@ -513,6 +528,67 @@ export default function AgentWizard({ onClose, onAgentCreated, onCreated }) {
                 <p className="text-sm text-slate-400">
                   Strictly separate Operon platform DB from your company database. Configure read-only table allowlists and hybrid retrieval.
                 </p>
+              </div>
+
+              <div className="p-4 rounded-xl bg-slate-950/60 border border-slate-800 space-y-4">
+                <div className="flex items-center gap-2 text-cyan-400 text-xs font-bold uppercase tracking-wider">
+                  <Database className="w-4 h-4" />
+                  Bind Workspace External Databases & Knowledge Bases
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div className="space-y-2">
+                    <div className="text-xs font-semibold text-slate-300">External Databases ({workspaceDataSources.length})</div>
+                    {workspaceDataSources.length === 0 ? (
+                      <p className="text-[11px] text-slate-500">No external databases connected yet in Data &amp; Knowledge.</p>
+                    ) : (
+                      workspaceDataSources.map((ds) => {
+                        const checked = selectedDataSourceIds.includes(ds.id);
+                        return (
+                          <label key={ds.id} className="flex items-center gap-2 p-2 rounded-lg bg-slate-900 border border-slate-800 cursor-pointer text-xs">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() =>
+                                setSelectedDataSourceIds((prev) =>
+                                  checked ? prev.filter((id) => id !== ds.id) : [...prev, ds.id]
+                                )
+                              }
+                              className="rounded text-cyan-500"
+                            />
+                            <span className="font-medium text-white">{ds.name}</span>
+                            <span className="text-[10px] text-slate-400 ml-auto">{ds.source_type} · {ds.status}</span>
+                          </label>
+                        );
+                      })
+                    )}
+                  </div>
+                  <div className="space-y-2">
+                    <div className="text-xs font-semibold text-slate-300">Knowledge Bases ({workspaceKnowledgeIndexes.length})</div>
+                    {workspaceKnowledgeIndexes.length === 0 ? (
+                      <p className="text-[11px] text-slate-500">No knowledge bases created yet in Data &amp; Knowledge.</p>
+                    ) : (
+                      workspaceKnowledgeIndexes.map((kb) => {
+                        const checked = selectedKnowledgeIds.includes(kb.id);
+                        return (
+                          <label key={kb.id} className="flex items-center gap-2 p-2 rounded-lg bg-slate-900 border border-slate-800 cursor-pointer text-xs">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() =>
+                                setSelectedKnowledgeIds((prev) =>
+                                  checked ? prev.filter((id) => id !== kb.id) : [...prev, kb.id]
+                                )
+                              }
+                              className="rounded text-cyan-500"
+                            />
+                            <span className="font-medium text-white">{kb.name}</span>
+                            <span className="text-[10px] text-slate-400 ml-auto">{kb.doc_count} docs</span>
+                          </label>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
               </div>
 
               <div className="p-4 rounded-xl bg-slate-950/60 border border-slate-800 space-y-4">

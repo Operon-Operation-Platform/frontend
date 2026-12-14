@@ -23,6 +23,7 @@ from database.postgres.models import (
     BusinessBranch,
     MCPServer,
     MCPServerTool,
+    AgentTool,
     DataSource,
     IntegrationConnection,
     Organization,
@@ -39,6 +40,7 @@ from agents.runners.sales_agent import OperonSalesAgentRunner
 from agents.runners.operations_agent import OperonOperationsAgentRunner
 
 router = APIRouter(prefix="/api/v1/runs", tags=["Operon Execution Runs"])
+_ACTIVE_RUN_TASKS = set()
 
 
 def get_agent_run_session(
@@ -126,13 +128,17 @@ async def trigger_agent_run(
 
     # 3. Load tenant resources (tools, data sources, integrations, MCP servers)
     mcp_servers = db.query(MCPServer).filter(MCPServer.organization_id == org.id, MCPServer.status == "active").all()
-    data_sources = db.query(DataSource).filter(DataSource.organization_id == org.id).all()
     integrations = db.query(IntegrationConnection).filter(IntegrationConnection.organization_id == org.id).all()
     integration_context = [
         {"id": ic.id, "provider_key": ic.provider_key, "name": ic.name, "status": ic.status}
         for ic in integrations
     ]
     model_settings = (latest_v.model_config_settings or {}) if latest_v else {}
+    data_source_ids = model_settings.get("data_source_ids")
+    data_source_query = db.query(DataSource).filter(DataSource.organization_id == org.id)
+    if isinstance(data_source_ids, list):
+        data_source_query = data_source_query.filter(DataSource.id.in_(data_source_ids)) if data_source_ids else data_source_query.filter(DataSource.id == "")
+    data_sources = data_source_query.all()
     selected_integration_keys = model_settings.get("integration_keys", [])
     if not isinstance(selected_integration_keys, list):
         selected_integration_keys = []
@@ -154,7 +160,30 @@ async def trigger_agent_run(
 
     # 4. Construct TenantContext
     run_id = f"run-{uuid.uuid4().hex[:10]}"
-    allowed_actions = latest_v.allowed_actions if latest_v and latest_v.allowed_actions else []
+    allowed_actions = list(latest_v.allowed_actions) if latest_v and latest_v.allowed_actions else []
+    if any(ds.connection_ref for ds in data_sources) and "query_approved_database" not in allowed_actions:
+        allowed_actions.append("query_approved_database")
+    if model_settings.get("knowledge_index_ids") and "search_knowledge" not in allowed_actions:
+        allowed_actions.append("search_knowledge")
+    custom_tools = [
+        {**row.permission_policy.get("custom_tool"), "slug": row.tool_slug}
+        for row in db.query(AgentTool).filter(AgentTool.agent_id == agent.id, AgentTool.enabled == True).all()
+        if isinstance(row.permission_policy, dict) and isinstance(row.permission_policy.get("custom_tool"), dict)
+    ]
+    for server in mcp_servers:
+        approved_mcp_tools = db.query(MCPServerTool).filter(
+            MCPServerTool.mcp_server_id == server.id,
+            MCPServerTool.approved == True,
+        ).all()
+        for mcp_tool in approved_mcp_tools:
+            schema = mcp_tool.schema or {}
+            custom_tools.append({
+                "slug": f"mcp_{server.id}_{mcp_tool.tool_name}",
+                "name": mcp_tool.tool_name,
+                "description": schema.get("description", "Tool provided by an MCP server."),
+                "parameters": schema.get("inputSchema") or schema.get("input_schema") or {"type": "object", "properties": {}},
+                "category": "mcp",
+            })
 
     tenant_context = TenantContext(
         run_id=run_id,
@@ -164,7 +193,17 @@ async def trigger_agent_run(
         template_key=agent.template_key,
         branch_id=req.branch_id,
         allowed_tools=allowed_actions,
-        data_sources=[{"id": ds.id, "name": ds.name, "source_type": ds.source_type} for ds in data_sources],
+        data_sources=[
+            {
+                "id": ds.id,
+                "name": ds.name,
+                "source_type": ds.source_type,
+                "status": ds.status,
+                "connection_ref": ds.connection_ref,
+                "schema_config": ds.schema_config or {},
+            }
+            for ds in data_sources
+        ],
         integrations=integration_context,
         mcp_servers=[{
             "id": s.id,
@@ -182,28 +221,58 @@ async def trigger_agent_run(
                 ).all()
             ],
         } for s in mcp_servers],
+        custom_tools=custom_tools,
         instructions=latest_v.instructions if latest_v else "",
         business_rules=latest_v.business_rules if latest_v else {},
         escalation_rules=latest_v.escalation_rules if latest_v else {},
         model_config_settings=model_settings,
     )
 
-    # 5. Dispatch execution to appropriate archetype runner
-    if agent.template_key == "customer_support":
-        run_result = await OperonSupportAgentAdapter.execute(tenant_context, req.input_payload)
-    elif agent.template_key == "sales":
-        run_result = await OperonSalesAgentRunner.execute(tenant_context, req.input_payload)
-    elif agent.template_key == "operations":
-        run_result = await OperonOperationsAgentRunner.execute(tenant_context, req.input_payload)
-    else:
-        run_result = await OperonSupportAgentAdapter.execute(tenant_context, req.input_payload)
+    # Persist the run first so the UI can attach to it while execution is underway.
+    trace_payload = {key: value for key, value in req.input_payload.items() if key not in {"media_files", "images", "image_url"}}
+    if req.input_payload.get("media_files"):
+        trace_payload["media_files"] = [
+            {"name": item.get("name"), "type": item.get("type"), "frame_count": len(item.get("frames") or []) or int(bool(item.get("data_url")))}
+            for item in req.input_payload["media_files"]
+        ]
+    with get_db_ctx() as run_db:
+        run_db.add(AgentRun(
+            id=run_id,
+            organization_id=org.id,
+            agent_id=agent.id,
+            version_id=latest_v.id if latest_v else None,
+            branch_id=req.branch_id,
+            status="running",
+            trigger_type=req.trigger_type,
+            input_payload=trace_payload,
+        ))
+        run_db.commit()
+
+    async def execute_run():
+        try:
+            if agent.template_key == "sales":
+                await OperonSalesAgentRunner.execute(tenant_context, req.input_payload)
+            elif agent.template_key == "operations":
+                await OperonOperationsAgentRunner.execute(tenant_context, req.input_payload)
+            else:
+                await OperonSupportAgentAdapter.execute(tenant_context, req.input_payload)
+        except Exception:
+            with get_db_ctx() as run_db:
+                run = run_db.query(AgentRun).filter(AgentRun.id == run_id).first()
+                if run and run.status == "running":
+                    run.status = "failed"
+                    run.error_message = "Agent execution failed."
+                    run_db.commit()
+
+    task = asyncio.create_task(execute_run())
+    _ACTIVE_RUN_TASKS.add(task)
+    task.add_done_callback(_ACTIVE_RUN_TASKS.discard)
 
     return {
         "run_id": run_id,
         "agent_id": agent.id,
         "template_key": agent.template_key,
-        "status": run_result.get("status", "running"),
-        "result": run_result,
+        "status": "running",
         "stream_url": f"/api/v1/runs/{run_id}/stream",
     }
 
@@ -283,6 +352,8 @@ def get_run_details(
                 "id": s.id,
                 "step_name": s.step_name,
                 "status": s.status,
+                "input_state": s.input_state,
+                "output_state": s.output_state,
                 "duration_ms": s.duration_ms,
                 "created_at": s.created_at.isoformat() if s.created_at else None,
             }
@@ -303,18 +374,27 @@ async def stream_run_execution(
     to the Operon dashboard.
     """
     async def event_generator():
-        for i in range(1, 10):
+        sent_steps = {}
+        for i in range(300):
             with get_db_ctx() as db:
                 run = db.query(AgentRun).filter(AgentRun.id == run_id).first()
                 if run:
                     steps = db.query(ExecutionStep).filter(ExecutionStep.run_id == run.id).all()
-                    data = {
-                        "run_id": run.id,
-                        "status": run.status,
-                        "steps_completed": len(steps),
-                        "latency_ms": run.latency_ms,
-                    }
-                    yield f"data: {json.dumps(data)}\n\n"
+                    for step in steps:
+                        fingerprint = (step.status, step.duration_ms)
+                        if sent_steps.get(step.id) == fingerprint:
+                            continue
+                        sent_steps[step.id] = fingerprint
+                        data = {
+                            "type": "step",
+                            "id": step.id,
+                            "name": step.step_name,
+                            "status": step.status,
+                            "duration_ms": step.duration_ms,
+                            "payload": {"input": step.input_state, "output": step.output_state},
+                        }
+                        yield f"data: {json.dumps(data, default=str)}\n\n"
+                    yield f"data: {json.dumps({'type': 'status', 'status': run.status})}\n\n"
                     if run.status in ["succeeded", "failed", "waiting_for_approval", "cancelled"]:
                         break
             await asyncio.sleep(1.0)

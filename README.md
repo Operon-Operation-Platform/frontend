@@ -497,7 +497,7 @@ You can also configure the API explicitly using a local `.env.local` file.
 For example:
 
 ```dotenv
-NEXT_PUBLIC_API_BASE_URL=http://localhost:8001
+NEXT_PUBLIC_API_BASE_URL=http://127.0.0.1:8001
 ```
 
 Use the complete API base URL for `NEXT_PUBLIC_API_BASE_URL`. See the [Configuration](#configuration) section for the supported selection order.
@@ -510,7 +510,7 @@ npm run dev
 
 Open the application at:
 
-`http://localhost:3000`
+`http://localhost:3001`
 
 The backend must be running for authenticated and data-backed features to work. Follow the [backend guide](https://github.com/Operon-Operation-Platform/backend/blob/feat/core-backend-implementation/README.md) to start the API.
 
@@ -524,7 +524,7 @@ flowchart TD
     CONFIG --> BACKEND[Start Operon Backend]
     CONFIG --> FRONTEND[Run npm run dev]
 
-    FRONTEND --> BROWSER[Open localhost:3000]
+    FRONTEND --> BROWSER[Open localhost:3001]
     BROWSER --> REQUEST[Frontend Sends API Requests]
     BACKEND --> REQUEST
 

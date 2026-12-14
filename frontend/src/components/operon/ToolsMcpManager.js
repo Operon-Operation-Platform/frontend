@@ -25,8 +25,9 @@ function CategoryBadge({ category }) {
   );
 }
 
-function ToolCard({ tool }) {
+function ToolCard({ tool, agentId, onBind }) {
   const [expanded, setExpanded] = useState(false);
+  const [binding, setBinding] = useState(false);
   const isEnabled = tool.enabled !== false;
   const inputSchema = tool.parameters || tool.input_schema;
   const isAvailable = tool.available !== false;
@@ -58,6 +59,13 @@ function ToolCard({ tool }) {
           </div>
         )}
 
+        <button type="button" disabled={!agentId || !isAvailable || binding} onClick={async () => {
+          setBinding(true);
+          try { await onBind?.(tool, agentId); } finally { setBinding(false); }
+        }} className="mt-3 rounded-lg bg-blue-600 px-3 py-1.5 text-[11px] font-semibold text-white disabled:cursor-not-allowed disabled:opacity-50">
+          {binding ? "Binding…" : "Bind Tool to Agent"}
+        </button>
+
         <button
           onClick={() => setExpanded(!expanded)}
           className="mt-3 text-xs text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-300 flex items-center gap-1 transition"
@@ -79,7 +87,7 @@ function ToolCard({ tool }) {
   );
 }
 
-function McpServerCard({ server, onConnect, onDisconnect, onApproveTool }) {
+function McpServerCard({ server, agentId, onConnect, onDisconnect, onApproveTool, onBindMcpTool }) {
   const [showTools, setShowTools] = useState(false);
   const isConnected = server.status === "active" || server.status === "connected";
   return (
@@ -107,8 +115,9 @@ function McpServerCard({ server, onConnect, onDisconnect, onApproveTool }) {
       {(server.discovered_tools || []).length > 0 && <div className="mb-3 border-t border-slate-200 pt-3 dark:border-slate-800">
         <button onClick={() => setShowTools(v => !v)} className="text-xs font-medium text-blue-700 hover:text-blue-800 dark:text-blue-300">{showTools ? "Hide discovered tools" : "Review discovered tools"}</button>
         {showTools && <div className="mt-2 space-y-2">{server.discovered_tools.map(tool => <div key={tool.id} className="flex items-center justify-between gap-3 rounded-xl bg-slate-50 p-2.5 dark:bg-slate-800/60">
-          <div className="min-w-0"><p className="truncate text-xs font-semibold text-slate-800 dark:text-slate-200">{tool.name}</p><p className="text-[10px] text-slate-500 dark:text-slate-400">{tool.approved ? "Approved" : "Awaiting your approval"}</p></div>
-          <button onClick={() => onApproveTool?.(server, tool, !tool.approved)} className={`shrink-0 rounded-lg px-2.5 py-1.5 text-[11px] font-semibold ${tool.approved ? "border border-red-200 bg-red-50 text-red-700 dark:border-red-500/20 dark:bg-red-500/10 dark:text-red-300" : "border border-emerald-200 bg-emerald-600 text-white dark:border-emerald-500/20 dark:bg-emerald-500/15 dark:text-emerald-300"}`}>{tool.approved ? "Revoke" : "Approve"}</button>
+          <div className="min-w-0"><p className="truncate text-xs font-semibold text-slate-800 dark:text-slate-200">{tool.name}</p><p className="text-[10px] text-slate-500 dark:text-slate-400">{tool.approved ? "Approved" : "Will be approved when bound to an agent"}</p></div>
+          <button disabled={!agentId} onClick={() => onBindMcpTool?.(server, tool, agentId)} className="shrink-0 rounded-lg bg-blue-600 px-2.5 py-1.5 text-[11px] font-semibold text-white disabled:opacity-50">Bind to Agent</button>
+          <button onClick={() => onApproveTool?.(server, tool, !tool.approved)} className={`shrink-0 rounded-lg px-2.5 py-1.5 text-[11px] font-semibold ${tool.approved ? "border border-red-200 bg-red-50 text-red-700 dark:border-red-500/20 dark:bg-red-500/10 dark:text-red-300" : "border border-slate-300 bg-white text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"}`}>{tool.approved ? "Revoke" : "Approve"}</button>
         </div>)}</div>}
       </div>}
 
@@ -248,6 +257,7 @@ function NativeMcpSnippet() {
 
 export default function ToolsMcpManager({
   tools = [],
+  agents = [],
   mcpServers = [],
   toolRequests = [],
   loading = false,
@@ -255,23 +265,50 @@ export default function ToolsMcpManager({
   onConnectMcp,
   onDisconnectMcp,
   onApproveMcpTool,
+  onBindTool,
+  onBindMcpTool,
   onRequestTool,
   onRefresh,
 }) {
   const [search, setSearch] = useState("");
+  const [selectedAgentId, setSelectedAgentId] = useState(agents[0]?.id || "");
+  const [bindingFeedback, setBindingFeedback] = useState("");
   const [tab, setTab] = useState("tools");
-  const [showRequestModal, setShowRequestModal] = useState(false);
   const [categoryFilter, setCategoryFilter] = useState("all");
   const [showMcpForm, setShowMcpForm] = useState(false);
   const [mcpForm, setMcpForm] = useState({ name: "", server_url: "", transport_type: "stream", auth_token: "" });
   const [mcpSaving, setMcpSaving] = useState(false);
   const [mcpError, setMcpError] = useState("");
 
+  useEffect(() => {
+    if (!agents.some((agent) => agent.id === selectedAgentId)) setSelectedAgentId(agents[0]?.id || "");
+  }, [agents, selectedAgentId]);
+
   const submitMcp = async (event) => {
     event.preventDefault(); setMcpSaving(true); setMcpError("");
     try { await onConnectMcp?.(mcpForm); setMcpForm({ name: "", server_url: "", transport_type: "stream", auth_token: "" }); setShowMcpForm(false); }
     catch (error) { setMcpError(error.message || "Could not connect MCP server."); }
     finally { setMcpSaving(false); }
+  };
+
+  const bindToolToAgent = async (tool, agentId) => {
+    setBindingFeedback("");
+    try {
+      await onBindTool?.(tool, agentId);
+      setBindingFeedback(`${tool.name} bound to ${agents.find((agent) => agent.id === agentId)?.name || "the selected agent"}.`);
+    } catch (error) {
+      setBindingFeedback(error.message || `Could not bind ${tool.name}.`);
+    }
+  };
+
+  const bindMcpToolToAgent = async (server, tool, agentId) => {
+    setBindingFeedback("");
+    try {
+      await onBindMcpTool?.(server, tool, agentId);
+      setBindingFeedback(`${tool.name} from ${server.name} bound to ${agents.find((agent) => agent.id === agentId)?.name || "the selected agent"}.`);
+    } catch (error) {
+      setBindingFeedback(error.message || `Could not bind ${tool.name}.`);
+    }
   };
 
   const filteredTools = tools.filter(t => {
@@ -300,14 +337,8 @@ export default function ToolsMcpManager({
       <div className="flex items-center justify-between flex-wrap gap-4">
         <div>
           <h2 className="text-xl font-bold text-slate-900 dark:text-gray-100">Tools & MCP</h2>
-          <p className="text-sm text-slate-600 dark:text-slate-400 mt-1">Manage agent capabilities, external MCP servers, and tool permissions</p>
+          <p className="text-sm text-slate-600 dark:text-slate-400 mt-1">Manage available capabilities and external MCP servers. Add custom API tools from an agent’s Bound Tools tab.</p>
         </div>
-        <button
-          onClick={() => setShowRequestModal(true)}
-          className="flex items-center gap-2 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium shadow-md shadow-blue-600/20 transition"
-        >
-          <Plus className="w-4 h-4" /> Request a Tool
-        </button>
       </div>
 
       {/* Tabs */}
@@ -328,10 +359,16 @@ export default function ToolsMcpManager({
         })}
       </div>
 
+      {bindingFeedback && <p role="status" className="rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-xs text-blue-800 dark:border-blue-500/20 dark:bg-blue-500/10 dark:text-blue-200">{bindingFeedback}</p>}
+
       {/* Tool Registry Tab */}
       {tab === "tools" && (
         <div className="space-y-4">
           <div className="flex items-center gap-3">
+            <select value={selectedAgentId} onChange={(event) => setSelectedAgentId(event.target.value)} className="max-w-56 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-800 dark:bg-slate-900">
+              <option value="">Select an agent to bind tools</option>
+              {agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
+            </select>
             <div className="relative flex-1 max-w-md">
               <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-500" />
               <input
@@ -358,7 +395,7 @@ export default function ToolsMcpManager({
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             {filteredTools.map(tool => (
-              <ToolCard key={tool.id || tool.name} tool={tool} onToggle={onToggleTool} />
+              <ToolCard key={tool.id || tool.name} tool={tool} agentId={selectedAgentId} onBind={bindToolToAgent} />
             ))}
           </div>
 
@@ -373,12 +410,18 @@ export default function ToolsMcpManager({
       {/* MCP Servers Tab */}
       {tab === "mcp" && (
         <div className="space-y-4">
+          <label className="block max-w-sm text-xs font-medium text-slate-700 dark:text-slate-300">Bind discovered tools to
+            <select value={selectedAgentId} onChange={(event) => setSelectedAgentId(event.target.value)} className="mt-1 w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-800 dark:bg-slate-900">
+              <option value="">Select an agent</option>
+              {agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
+            </select>
+          </label>
           <div className="flex justify-end"><button onClick={() => setShowMcpForm(v => !v)} className="flex items-center gap-2 rounded-xl bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700"><Plus className="h-4 w-4" /> Add MCP server</button></div>
           {showMcpForm && <form onSubmit={submitMcp} className="grid grid-cols-1 gap-3 rounded-2xl border border-blue-200 bg-white p-5 dark:border-slate-700 dark:bg-slate-900 sm:grid-cols-2">
             <label className="text-xs font-medium text-slate-700 dark:text-slate-300">Server name<input required value={mcpForm.name} onChange={e => setMcpForm({...mcpForm, name:e.target.value})} className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100" /></label>
-            <label className="text-xs font-medium text-slate-700 dark:text-slate-300">Server URL<input required type="url" value={mcpForm.server_url} onChange={e => setMcpForm({...mcpForm, server_url:e.target.value})} className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100" /></label>
+            <label className="text-xs font-medium text-slate-700 dark:text-slate-300">MCP endpoint URL<input required type="url" placeholder="https://mcp.supabase.com/mcp" value={mcpForm.server_url} onChange={e => setMcpForm({...mcpForm, server_url:e.target.value})} className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100" /><span className="mt-1 block text-[11px] text-slate-500">Use the MCP endpoint URL, not a website or plugin page.</span></label>
             <label className="text-xs font-medium text-slate-700 dark:text-slate-300">Transport<select value={mcpForm.transport_type} onChange={e => setMcpForm({...mcpForm, transport_type:e.target.value})} className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"><option value="stream">Streamable HTTP</option><option value="sse">SSE</option></select></label>
-            <label className="text-xs font-medium text-slate-700 dark:text-slate-300">Auth token (optional)<input type="password" value={mcpForm.auth_token} onChange={e => setMcpForm({...mcpForm, auth_token:e.target.value})} className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100" /></label>
+            <label className="text-xs font-medium text-slate-700 dark:text-slate-300">Auth token (optional)<input type="password" value={mcpForm.auth_token} onChange={e => setMcpForm({...mcpForm, auth_token:e.target.value})} className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100" /><span className="mt-1 block text-[11px] text-slate-500">For Supabase, use a scoped personal access token.</span></label>
             {mcpError && <p className="text-sm text-red-600 sm:col-span-2">{mcpError}</p>}
             <div className="flex justify-end gap-2 sm:col-span-2"><button type="button" onClick={() => setShowMcpForm(false)} className="rounded-xl border border-slate-300 px-4 py-2 text-sm text-slate-700 dark:border-slate-700 dark:text-slate-300">Cancel</button><button disabled={mcpSaving} className="rounded-xl bg-blue-600 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">{mcpSaving ? "Connecting..." : "Connect and discover tools"}</button></div>
           </form>}
@@ -393,7 +436,7 @@ export default function ToolsMcpManager({
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
                 {mcpServers.map(server => (
-                <McpServerCard key={server.id || server.name} server={server} onConnect={onConnectMcp} onDisconnect={onDisconnectMcp} onApproveTool={onApproveMcpTool} />
+                <McpServerCard key={server.id || server.name} server={server} agentId={selectedAgentId} onConnect={onConnectMcp} onDisconnect={onDisconnectMcp} onApproveTool={onApproveMcpTool} onBindMcpTool={bindMcpToolToAgent} />
               ))}
             </div>
           )}
@@ -435,7 +478,6 @@ export default function ToolsMcpManager({
         </section>
       )}
 
-      <RequestToolModal open={showRequestModal} onClose={() => setShowRequestModal(false)} onSubmit={onRequestTool} />
     </div>
   );
 }

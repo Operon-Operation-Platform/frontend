@@ -10,6 +10,7 @@ redis>=5.0.3
 arq>=0.25.0
 apscheduler>=3.10.4
 langgraph>=0.0.197
+langgraph-checkpoint-postgres>=3.2.1
 pwdlib>=0.2.0
 bcrypt>=4.1.2
 python-dotenv>=1.0.1

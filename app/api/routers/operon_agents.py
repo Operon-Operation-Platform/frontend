@@ -4,9 +4,13 @@ Manages agent lifecycle, templates (Support, Sales, Operations),
 immutable versioning, business branch scoping, and draft-to-active transitions.
 """
 
+import hashlib
+import logging
+import secrets
 import uuid
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -14,7 +18,6 @@ from database.postgres.database import get_db
 from database.postgres.models import (
     Agent,
     AgentVersion,
-    AgentTemplate,
     AgentBranchAssignment,
     AgentRun,
     BusinessBranch,
@@ -22,22 +25,22 @@ from database.postgres.models import (
     Approval,
     AuditEvent,
     IntegrationConnection,
-    DataSource,
     AgentTool,
+    AgentAPIKey,
+    AgentAPIUsage,
 )
 from api.routers.operon_auth import get_current_tenant_session
 from agents.workflows.agent_builder_workflow import (
-    BuilderState,
-    step_understand_request,
-    step_specification,
     resume_workflow_step,
     create_initial_plan_steps,
-    persist_builder_session,
+    run_builder_start,
 )
 from services.llm_provider import generate_chat_response, DEFAULT_MODEL, SUPPORTED_MODELS
-from services.evaluation_service import EvaluationService
+from services.agent_public_api import generate_agent_reply
+from services.tenant_context_builder import build_tenant_context
 
 router = APIRouter(prefix="/api/v1/agents", tags=["Operon Agent Builder"])
+logger = logging.getLogger("operon.agent_builder")
 
 
 # -----------------------------------------------------------------------------
@@ -153,6 +156,146 @@ class AgentUpdateRequest(BaseModel):
 def list_agent_templates():
     """Return available agent archetype templates."""
     return DEFAULT_TEMPLATES
+
+
+def _owned_agent(agent_id: str, session: Dict[str, Any], db: Session) -> Agent:
+    agent = db.query(Agent).filter(
+        Agent.id == agent_id,
+        Agent.organization_id == session["organization"].id,
+        Agent.is_deleted == False,
+    ).first()
+    if not agent:
+        raise HTTPException(status_code=404, detail="Agent not found.")
+    return agent
+
+
+@router.get("/{agent_id}/api-keys")
+def list_agent_api_keys(agent_id: str, session: Dict[str, Any] = Depends(get_current_tenant_session), db: Session = Depends(get_db)):
+    agent = _owned_agent(agent_id, session, db)
+    keys = db.query(AgentAPIKey).filter(AgentAPIKey.agent_id == agent.id).order_by(AgentAPIKey.created_at.desc()).all()
+    return [{
+        "id": key.id,
+        "name": key.name,
+        "key_prefix": key.key_prefix,
+        "created_at": key.created_at.isoformat() if key.created_at else None,
+        "last_used_at": key.last_used_at.isoformat() if key.last_used_at else None,
+        "revoked_at": key.revoked_at.isoformat() if key.revoked_at else None,
+    } for key in keys]
+
+
+@router.post("/{agent_id}/api-keys", status_code=status.HTTP_201_CREATED)
+def create_agent_api_key(
+    agent_id: str,
+    req: AgentAPIKeyCreateRequest,
+    session: Dict[str, Any] = Depends(get_current_tenant_session),
+    db: Session = Depends(get_db),
+):
+    agent = _owned_agent(agent_id, session, db)
+    raw_key = f"sk_agent_{secrets.token_urlsafe(36)}"
+    key = AgentAPIKey(
+        organization_id=agent.organization_id,
+        agent_id=agent.id,
+        created_by=session["user"].id,
+        name=req.name.strip()[:100] or "Production key",
+        key_hash=hashlib.sha256(raw_key.encode("utf-8")).hexdigest(),
+        key_prefix=raw_key[:20],
+    )
+    db.add(key)
+    db.commit()
+    db.refresh(key)
+    return {
+        "id": key.id,
+        "name": key.name,
+        "api_key": raw_key,
+        "key_prefix": key.key_prefix,
+        "created_at": key.created_at.isoformat() if key.created_at else None,
+        "message": "Copy this key now. It will not be shown again.",
+    }
+
+
+@router.delete("/{agent_id}/api-keys/{key_id}")
+def revoke_agent_api_key(
+    agent_id: str,
+    key_id: str,
+    session: Dict[str, Any] = Depends(get_current_tenant_session),
+    db: Session = Depends(get_db),
+):
+    agent = _owned_agent(agent_id, session, db)
+    key = db.query(AgentAPIKey).filter(AgentAPIKey.id == key_id, AgentAPIKey.agent_id == agent.id).first()
+    if not key:
+        raise HTTPException(status_code=404, detail="API key not found.")
+    if key.revoked_at is None:
+        key.revoked_at = datetime.now(timezone.utc)
+        db.commit()
+    return {"id": key.id, "revoked_at": key.revoked_at.isoformat()}
+
+
+@router.get("/{agent_id}/api-usage")
+def get_agent_api_usage(agent_id: str, session: Dict[str, Any] = Depends(get_current_tenant_session), db: Session = Depends(get_db)):
+    agent = _owned_agent(agent_id, session, db)
+    since = datetime.now(timezone.utc) - timedelta(days=30)
+    records = db.query(AgentAPIUsage).filter(
+        AgentAPIUsage.agent_id == agent.id,
+        AgentAPIUsage.created_at >= since,
+    ).all()
+    count = len(records)
+    keys = db.query(AgentAPIKey).filter(AgentAPIKey.agent_id == agent.id).all()
+    by_key = []
+    for key in keys:
+        key_records = [row for row in records if row.api_key_id == key.id]
+        key_count = len(key_records)
+        by_key.append({
+            "key_id": key.id,
+            "name": key.name,
+            "key_prefix": key.key_prefix,
+            "revoked": key.revoked_at is not None,
+            "requests": key_count,
+            "total_tokens": sum(row.total_tokens for row in key_records),
+            "average_latency_ms": round(sum(row.latency_ms for row in key_records) / key_count, 2) if key_count else 0,
+        })
+    return {
+        "period_days": 30,
+        "requests": count,
+        "successful_requests": sum(1 for row in records if row.status == "succeeded"),
+        "failed_requests": sum(1 for row in records if row.status == "failed"),
+        "total_tokens": sum(row.total_tokens for row in records),
+        "average_latency_ms": round(sum(row.latency_ms for row in records) / count, 2) if count else 0,
+        "by_key": by_key,
+    }
+
+
+@router.post("/{agent_id}/preview")
+async def preview_agent(
+    agent_id: str,
+    req: AgentPreviewRequest,
+    session: Dict[str, Any] = Depends(get_current_tenant_session),
+    db: Session = Depends(get_db),
+):
+    agent = _owned_agent(agent_id, session, db)
+    version = db.query(AgentVersion).filter(AgentVersion.agent_id == agent.id).order_by(AgentVersion.version_number.desc()).first()
+    if not version:
+        raise HTTPException(status_code=409, detail="This agent has no configuration to preview.")
+    settings = version.model_config_settings or {}
+    tenant_context = build_tenant_context(
+        db=db,
+        agent=agent,
+        version=version,
+        run_id=f"preview-{uuid.uuid4().hex[:10]}",
+    )
+    result = await generate_agent_reply(
+        instructions=version.instructions,
+        business_rules=version.business_rules,
+        approval_policy=version.escalation_rules,
+        allowed_actions=version.allowed_actions if isinstance(version.allowed_actions, list) else [],
+        model=settings.get("model", DEFAULT_MODEL),
+        temperature=float(settings.get("temperature", 0.2)),
+        history=[],
+        message=req.message,
+        customer_data=req.customer_data,
+        tenant_context=tenant_context,
+    )
+    result.pop("usage", None)
+    return result
 
 
 @router.get("")
@@ -447,6 +590,15 @@ class BuilderChatRequest(BaseModel):
     message: str
 
 
+class AgentAPIKeyCreateRequest(BaseModel):
+    name: str = "Production key"
+
+
+class AgentPreviewRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=20000)
+    customer_data: Dict[str, Any] = Field(default_factory=dict)
+
+
 class DeleteConfirmedRequest(BaseModel):
     confirm_name: str
     acknowledge_permanent: bool
@@ -513,79 +665,99 @@ def get_dashboard_stats(
 @router.post("/builder/start", status_code=status.HTTP_201_CREATED)
 async def start_builder_session(
     req: StartBuilderRequest,
+    request: Request,
+    background_tasks: BackgroundTasks,
     session: Dict[str, Any] = Depends(get_current_tenant_session),
     db: Session = Depends(get_db),
 ):
-    """Start a resumable agent creation LangGraph workflow."""
+    """Save the request first, then queue durable background agent generation."""
     org = session["organization"]
     user = session["user"]
     thread_id = f"builder-thread-{uuid.uuid4().hex[:12]}"
-
-    state = BuilderState(
-        thread_id=thread_id,
-        organization_id=org.id,
-        user_id=user.id,
-        mode=req.mode,
-        model=req.model,
-        prompt=req.prompt or (f"Create an agent from template '{req.template_key}'" if req.mode == "template" else ""),
-        business_objective=req.business_objective or "",
-        instructions=req.instructions or "",
-        raw_json=req.raw_json,
-        current_step="understanding",
-        status="in_progress",
-        plan_steps=create_initial_plan_steps(),
-        chat_history=[
-            {"role": "assistant", "content": f"Welcome! I am initializing your agent builder workspace using {req.model}."}
-        ],
-    )
-
+    template_spec = None
     if req.mode == "template":
-        # Prepopulate agent spec with template definition
         tmpl = next((t for t in DEFAULT_TEMPLATES if t["key"] == req.template_key), DEFAULT_TEMPLATES[0])
-        state.agent_spec = {
+        template_spec = {
             "name": req.name or tmpl["name"],
             "description": tmpl["description"],
             "instructions": req.instructions or tmpl["default_instructions"],
             "business_objective": tmpl["description"],
             "rules": ["Follow SLA guidelines", "Verify tenant authorization"],
             "success_criteria": [tmpl["success_metric"]],
-            "required_integrations": tmpl["recommended_integrations"],
+            "recommended_integrations": tmpl["recommended_integrations"],
             "required_data_sources": ["postgres", "hybrid"],
             "required_tools": tmpl["default_tools"],
             "approval_policy": {"require_human_approval_for": [tmpl["approval_examples"]]},
         }
-        res2 = await step_specification(state)
-        state.current_step = res2["current_step"]
-        state.status = res2["status"]
-        state.plan_steps = res2["plan_steps"]
-        state.pending_interruption = res2["pending_interruption"]
-    else:
-        # Run node 1: Understand request
-        res1 = await step_understand_request(state)
-        state.current_step = res1["current_step"]
-        state.plan_steps = res1["plan_steps"]
-        state.agent_spec = res1["agent_spec"]
-        if req.name:
-            state.agent_spec["name"] = req.name
-
-        # Run node 2: Generate specification & identify integrations
-        res2 = await step_specification(state)
-        state.current_step = res2["current_step"]
-        state.status = res2["status"]
-        state.plan_steps = res2["plan_steps"]
-        state.pending_interruption = res2["pending_interruption"]
-
-    persist_builder_session(state)
-
-    return {
-        "thread_id": state.thread_id,
-        "status": state.status,
-        "current_step": state.current_step,
-        "plan_steps": state.plan_steps,
-        "agent_spec": state.agent_spec,
-        "pending_interruption": state.pending_interruption,
-        "chat_history": state.chat_history,
+    builder_input = {
+        "mode": req.mode,
+        "template_key": req.template_key,
+        "template_spec": template_spec,
+        "prompt": req.prompt or (f"Create an agent from template '{req.template_key}'" if req.mode == "template" else ""),
+        "name": req.name or "",
+        "business_objective": req.business_objective or "",
+        "instructions": req.instructions or "",
+        "raw_json": req.raw_json,
+        "model": req.model,
+        "attempt": 1,
     }
+    record = AgentBuilderSession(
+        organization_id=org.id,
+        user_id=user.id,
+        thread_id=thread_id,
+        status="queued",
+        current_step="understanding",
+        plan_steps=create_initial_plan_steps(),
+        agent_draft_spec=template_spec or {},
+        pending_interruption={"step": "understanding", "title": "Your agent request is saved and queued", "action_required": False},
+        chat_history=[{"role": "assistant", "content": f"Your request is saved. I am generating the agent plan with {req.model}. You can leave and resume this setup later."}],
+        builder_input=builder_input,
+    )
+    db.add(record)
+    db.commit()
+
+    queued = await _enqueue_builder_job(request, thread_id, 1)
+    if not queued:
+        record.pending_interruption = {
+            "step": "understanding",
+            "title": "Generating your agent plan",
+            "description": "The queue service is unavailable. Generation is running in the API background; your request is saved.",
+            "action_required": False,
+        }
+        db.commit()
+        background_tasks.add_task(run_builder_start, thread_id)
+    return _builder_session_payload(record)
+
+
+def _builder_session_payload(record: AgentBuilderSession) -> dict:
+    return {
+        "thread_id": record.thread_id,
+        "status": record.status,
+        "current_step": record.current_step,
+        "plan_steps": record.plan_steps or [],
+        "agent_spec": record.agent_draft_spec or {},
+        "pending_interruption": record.pending_interruption,
+        "chat_history": record.chat_history or [],
+    }
+
+
+async def _enqueue_builder_job(request: Request, thread_id: str, attempt: int) -> bool:
+    startup_task = getattr(request.app.state, "redis_startup_task", None)
+    if startup_task is not None and not startup_task.done():
+        await startup_task
+    arq_redis = getattr(request.app.state, "arq_redis", None)
+    if arq_redis is None:
+        return False
+    try:
+        job = await arq_redis.enqueue_job(
+            "run_agent_builder_start",
+            thread_id,
+            _job_id=f"agent-builder-{thread_id}-{attempt}",
+        )
+        return job is not None
+    except Exception:
+        logger.exception("Failed to enqueue builder session %s attempt %s", thread_id, attempt)
+        return False
 
 
 @router.get("/builder/session/{thread_id}")
@@ -599,21 +771,69 @@ def get_builder_session(
     record = db.query(AgentBuilderSession).filter(
         AgentBuilderSession.thread_id == thread_id,
         AgentBuilderSession.organization_id == org.id,
+        AgentBuilderSession.user_id == session["user"].id,
     ).first()
     if not record:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Builder session not found.")
 
     return {
-        "thread_id": record.thread_id,
-        "status": record.status,
-        "current_step": record.current_step,
-        "plan_steps": record.plan_steps,
-        "agent_spec": record.agent_draft_spec,
-        "pending_interruption": record.pending_interruption,
-        "chat_history": record.chat_history or [],
+        **_builder_session_payload(record),
         "created_at": record.created_at.isoformat() if record.created_at else None,
         "updated_at": record.updated_at.isoformat() if record.updated_at else None,
     }
+
+
+@router.get("/builder/sessions")
+def list_builder_sessions(
+    session: Dict[str, Any] = Depends(get_current_tenant_session),
+    db: Session = Depends(get_db),
+):
+    """List this user's unfinished builder sessions for recovery after sign-in."""
+    records = (
+        db.query(AgentBuilderSession)
+        .filter(
+            AgentBuilderSession.organization_id == session["organization"].id,
+            AgentBuilderSession.user_id == session["user"].id,
+            AgentBuilderSession.status != "published",
+        )
+        .order_by(AgentBuilderSession.updated_at.desc())
+        .limit(20)
+        .all()
+    )
+    return [_builder_session_payload(record) for record in records]
+
+
+@router.post("/builder/session/{thread_id}/retry")
+async def retry_builder_session(
+    thread_id: str,
+    request: Request,
+    background_tasks: BackgroundTasks,
+    session: Dict[str, Any] = Depends(get_current_tenant_session),
+    db: Session = Depends(get_db),
+):
+    record = db.query(AgentBuilderSession).filter(
+        AgentBuilderSession.thread_id == thread_id,
+        AgentBuilderSession.organization_id == session["organization"].id,
+        AgentBuilderSession.user_id == session["user"].id,
+    ).first()
+    if not record:
+        raise HTTPException(status_code=404, detail="Builder session not found.")
+    if record.status in {"queued", "generating"}:
+        return _builder_session_payload(record)
+    if record.status != "failed":
+        raise HTTPException(status_code=409, detail="This builder session cannot be retried in its current state.")
+    payload = dict(record.builder_input or {})
+    attempt = int(payload.get("attempt", 1)) + 1
+    payload["attempt"] = attempt
+    record.builder_input = payload
+    record.status = "queued"
+    record.pending_interruption = {"step": "understanding", "title": "Retrying agent plan generation", "action_required": False}
+    db.commit()
+    if not await _enqueue_builder_job(request, thread_id, attempt):
+        record.pending_interruption = {"step": "understanding", "title": "Retrying agent plan generation", "description": "The queue service is unavailable. Generation is running in the API background; your request remains saved.", "action_required": False}
+        db.commit()
+        background_tasks.add_task(run_builder_start, thread_id)
+    return _builder_session_payload(record)
 
 
 @router.post("/builder/session/{thread_id}/resume")
@@ -621,8 +841,16 @@ async def resume_builder_session(
     thread_id: str,
     req: ResumeStepRequest,
     session: Dict[str, Any] = Depends(get_current_tenant_session),
+    db: Session = Depends(get_db),
 ):
     """Resume a paused workflow when the user completes an interruption form and clicks Done."""
+    record = db.query(AgentBuilderSession).filter(
+        AgentBuilderSession.thread_id == thread_id,
+        AgentBuilderSession.organization_id == session["organization"].id,
+        AgentBuilderSession.user_id == session["user"].id,
+    ).first()
+    if not record:
+        raise HTTPException(status_code=404, detail="Builder session not found.")
     try:
         updated = await resume_workflow_step(
             thread_id=thread_id,
@@ -646,6 +874,7 @@ async def chat_with_builder(
     record = db.query(AgentBuilderSession).filter(
         AgentBuilderSession.thread_id == thread_id,
         AgentBuilderSession.organization_id == org.id,
+        AgentBuilderSession.user_id == session["user"].id,
     ).first()
     if not record:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Builder session not found.")
@@ -676,6 +905,7 @@ async def publish_builder_agent(
     record = db.query(AgentBuilderSession).filter(
         AgentBuilderSession.thread_id == thread_id,
         AgentBuilderSession.organization_id == org.id,
+        AgentBuilderSession.user_id == user.id,
     ).first()
     if not record:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Builder session not found.")
@@ -716,7 +946,11 @@ async def publish_builder_agent(
         business_rules={"rules": spec.get("rules", []), "objective": spec.get("business_objective", "")},
         allowed_actions=spec.get("bound_tools", ["search_knowledge", "query_approved_database"]),
         escalation_rules=spec.get("approval_policy", {}),
-        model_config_settings={"model": DEFAULT_MODEL, "temperature": 0.2},
+        model_config_settings={
+            "model": record.builder_input.get("model", DEFAULT_MODEL) if record.builder_input else DEFAULT_MODEL,
+            "temperature": 0.2,
+            "integration_keys": spec.get("recommended_integrations", spec.get("required_integrations", [])),
+        },
     )
     db.add(version)
 

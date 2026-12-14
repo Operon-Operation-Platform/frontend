@@ -2,7 +2,7 @@ services:
   - type: web
     name: operon-api
     runtime: docker
-    repo: https://github.com/Operon-Operation-Platform/git
+    repo: https://github.com/Operon-Operation-Platform/backend.git
     branch: feat/core-backend-implementation
     dockerContext: ./app
     dockerfilePath: ./app/Dockerfile
@@ -20,6 +20,24 @@ services:
         sync: false
       - key: FRONTEND_HOST
         value: operon-frontend.onrender.com
+
+  - type: worker
+    name: operon-api-worker
+    runtime: docker
+    repo: https://github.com/Operon-Operation-Platform/backend.git
+    branch: feat/core-backend-implementation
+    dockerContext: ./app
+    dockerfilePath: ./app/Dockerfile
+    dockerCommand: python -m arq api.background_tasks.arq_worker.WorkerSettings
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: REDIS_URL
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: HF_TOKEN
+        sync: false
 
   - type: web
     name: operon-frontend

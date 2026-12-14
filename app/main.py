@@ -1,5 +1,6 @@
 from contextlib import asynccontextmanager
 import asyncio
+import logging
 import os
 from pathlib import Path
 import shlex
@@ -39,6 +40,7 @@ from agents.graph import initialize_graph
 from cache import configure_redis
 
 scheduler = AsyncIOScheduler()
+logger = logging.getLogger("operon.api")
 
 
 def _build_arq_settings() -> RedisSettings:
@@ -106,6 +108,7 @@ async def lifespan(app: FastAPI):
             app.state.arq_redis = arq_redis
             app.state.arq_worker_process = _start_arq_worker_process()
         except Exception:
+            logger.exception("Redis/ARQ initialization failed; durable background jobs are unavailable.")
             redis_client = None
             pool = None
             arq_redis = None
@@ -232,11 +235,12 @@ from api.routers import (
     operon_approvals,
     operon_platform_admin,
     operon_evaluations,
+    public_agent_api,
 )
-from database.postgres.database import Base, engine
+from database.postgres.database import ensure_database_schema
 
 try:
-    Base.metadata.create_all(bind=engine)
+    ensure_database_schema()
 except Exception:
     pass
 
@@ -249,4 +253,5 @@ app.include_router(operon_runs.router)
 app.include_router(operon_approvals.router)
 app.include_router(operon_platform_admin.router)
 app.include_router(operon_evaluations.router)
+app.include_router(public_agent_api.router)
 

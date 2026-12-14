@@ -10,7 +10,7 @@ import {
 
 const STATUS_CONFIG = {
   running:   { color: "text-emerald-700 dark:text-emerald-400", bg: "bg-emerald-50 dark:bg-emerald-500/10 border-emerald-200 dark:border-emerald-500/20", dot: "bg-emerald-600", label: "Running" },
-  succeeded: { color: "text-blue-700 dark:text-blue-400",    bg: "bg-blue-50 dark:bg-blue-500/10 border-blue-200 dark:border-blue-500/20",       dot: "bg-blue-600",    label: "Succeeded" },
+  succeeded: { color: "text-emerald-700 dark:text-emerald-400", bg: "bg-emerald-50 dark:bg-emerald-500/10 border-emerald-200 dark:border-emerald-500/20", dot: "bg-emerald-600", label: "Succeeded" },
   failed:    { color: "text-red-700 dark:text-red-400",     bg: "bg-red-50 dark:bg-red-500/10 border-red-200 dark:border-red-500/20",          dot: "bg-red-600",     label: "Failed" },
   paused:    { color: "text-amber-700 dark:text-amber-400",   bg: "bg-amber-50 dark:bg-amber-500/10 border-amber-200 dark:border-amber-500/20",      dot: "bg-amber-600",   label: "Paused" },
   pending:   { color: "text-slate-600 dark:text-gray-400",   bg: "bg-slate-100 dark:bg-slate-500/10 border-slate-200 dark:border-slate-500/20",      dot: "bg-slate-500",   label: "Pending" },

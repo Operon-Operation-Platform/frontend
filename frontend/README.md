@@ -18,7 +18,7 @@ npm ci
 npm run dev
 ```
 
-Open `http://localhost:3000`. By default, API requests target `http://localhost:8000` (the default local FastAPI port). If you start the API with Docker Compose, which exposes port 8001, set `NEXT_PUBLIC_API_BASE_URL=http://localhost:8001`. See the [backend guide](https://github.com/Operon-Operation-Platform/backend/blob/feat/core-backend-implementation/README.md) to start the API.
+Open `http://localhost:3001`. By default, API requests target `http://localhost:8001`, matching the local backend Docker Compose port. Override this with `NEXT_PUBLIC_API_BASE_URL` if your API runs elsewhere. See the [backend guide](https://github.com/Operon-Operation-Platform/backend/blob/feat/core-backend-implementation/README.md) to start the API.
 
 ## Configuration
 
@@ -26,7 +26,7 @@ The API base URL is selected in this order:
 
 1. `NEXT_PUBLIC_API_BASE_URL` — full API base URL.
 2. `NEXT_PUBLIC_API_HOST` — host name, to which the app adds `https://`.
-3. Local default — `http://localhost:8000`.
+3. Local default — `http://localhost:8001`.
 
 `NEXT_PUBLIC_*` settings are exposed to browser code and embedded during the Next.js build. Set only public values there. Never put API keys, signing secrets, or user credentials in frontend variables.
 

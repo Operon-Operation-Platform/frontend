@@ -18,7 +18,8 @@ from paths import PROJECT_ROOT
 load_dotenv(PROJECT_ROOT / ".env")
 
 from agents.graph import initialize_graph, get_graph
-from database.postgres.database import get_db_ctx
+from agents.workflows.agent_builder_workflow import run_builder_start
+from database.postgres.database import ensure_database_schema, get_db_ctx
 from database.postgres import models
 from api.background_tasks.ticket_payloads import build_recovery_graph_state
 from database.postgres.config import (
@@ -97,6 +98,11 @@ async def run_langgraph_task(
             logger.debug("Langfuse flush failed: %s", exc)
 
 
+async def run_agent_builder_start(ctx: dict[str, Any], thread_id: str) -> dict[str, Any]:
+    """Generate an agent draft from input already persisted in PostgreSQL."""
+    return await run_builder_start(thread_id)
+
+
 async def recover_unfinished_tickets(ctx: dict[str, Any]) -> None:
     """
     Requeue any queued tickets that never reached LangGraph.
@@ -144,8 +150,36 @@ async def recover_unfinished_tickets(ctx: dict[str, Any]) -> None:
     finally:
         await arq_redis.aclose()
 
+
+async def recover_unfinished_agent_builders(ctx: dict[str, Any]) -> None:
+    """Requeue builder sessions saved before a worker restart or lost connection."""
+    with get_db_ctx() as db:
+        sessions = (
+            db.query(models.AgentBuilderSession)
+            .filter(models.AgentBuilderSession.status.in_(["queued", "generating"]))
+            .all()
+        )
+        queued = [(item.thread_id, dict(item.builder_input or {})) for item in sessions]
+    if not queued:
+        return
+
+    for thread_id, payload in queued:
+        attempt = int(payload.get("attempt", 1))
+        try:
+            job = await ctx["redis"].enqueue_job(
+                "run_agent_builder_start",
+                thread_id,
+                _job_id=f"agent-builder-{thread_id}-{attempt}",
+            )
+            if job is None:
+                logger.info("Builder session %s already has a queued generation job", thread_id)
+        except Exception:
+            logger.exception("Failed to recover builder session %s", thread_id)
+
 async def startup(ctx: dict[str, Any]) -> None:
     """Open DB connections, pre-load models & compile graph on ARQ worker boot."""
+
+    ensure_database_schema()
 
     sanitized_db_url = resolve_postgres_url(settings.DATABASE_URL).replace(
         "postgresql+psycopg://",
@@ -180,6 +214,7 @@ async def startup(ctx: dict[str, Any]) -> None:
     initialize_graph(checkpointer)
 
     await recover_unfinished_tickets(ctx)
+    await recover_unfinished_agent_builders(ctx)
 
 
 async def shutdown(ctx: dict[str, Any]) -> None:
@@ -191,7 +226,7 @@ async def shutdown(ctx: dict[str, Any]) -> None:
 
 class WorkerSettings:
     """Settings loaded by ARQ CLI."""
-    functions = [run_langgraph_task]
+    functions = [run_langgraph_task, run_agent_builder_start]
     on_startup = startup
     on_shutdown = shutdown
     redis_settings = _build_arq_settings()

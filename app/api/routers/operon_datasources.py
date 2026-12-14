@@ -13,17 +13,33 @@ from sqlalchemy.orm import Session
 from database.postgres.database import get_db
 from database.postgres.models import DataSource, KnowledgeIndex
 from api.routers.operon_auth import get_current_tenant_session
+from services.secret_vault import encrypt_credentials
+from services.external_db import (
+    decrypt_connection_uri,
+    normalize_connection_uri,
+    redact_connection_uri,
+    test_external_database,
+)
 
 router = APIRouter(prefix="/api/v1/datasources", tags=["Operon Data Sources"])
 
 
 class ConnectDataSourceRequest(BaseModel):
     name: str
-    source_type: str  # postgres, mysql, neo4j, vector, hybrid
+    source_type: str  # postgres, mysql, sqlite, neo4j, vector, hybrid
     connection_uri: Optional[str] = None
     allowlisted_tables: Optional[List[str]] = None
     allowlisted_schemas: Optional[List[str]] = None
     read_only: bool = True
+
+
+class UpdateDataSourceRequest(BaseModel):
+    name: Optional[str] = None
+    source_type: Optional[str] = None
+    connection_uri: Optional[str] = None
+    allowlisted_tables: Optional[List[str]] = None
+    allowlisted_schemas: Optional[List[str]] = None
+    read_only: Optional[bool] = None
 
 
 class KnowledgeIndexCreateRequest(BaseModel):
@@ -31,6 +47,20 @@ class KnowledgeIndexCreateRequest(BaseModel):
     retrieval_mode: str = "hybrid"  # keyword, vector, hybrid
     agent_id: Optional[str] = None
     documents: Optional[List[Dict[str, Any]]] = None
+
+
+def _serialize_data_source(s: DataSource) -> Dict[str, Any]:
+    raw_uri = decrypt_connection_uri(s.connection_ref) if s.connection_ref else None
+    return {
+        "id": s.id,
+        "name": s.name,
+        "source_type": s.source_type,
+        "status": s.status,
+        "has_connection_uri": bool(s.connection_ref),
+        "connection_preview": redact_connection_uri(raw_uri) if raw_uri else None,
+        "schema_config": s.schema_config or {},
+        "created_at": s.created_at.isoformat() if s.created_at else None,
+    }
 
 
 @router.get("")
@@ -41,17 +71,7 @@ def list_data_sources(
     """List customer connected data sources."""
     org = session["organization"]
     sources = db.query(DataSource).filter(DataSource.organization_id == org.id).all()
-    return [
-        {
-            "id": s.id,
-            "name": s.name,
-            "source_type": s.source_type,
-            "status": s.status,
-            "schema_config": s.schema_config or {},
-            "created_at": s.created_at.isoformat() if s.created_at else None,
-        }
-        for s in sources
-    ]
+    return [_serialize_data_source(s) for s in sources]
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)
@@ -60,47 +80,167 @@ def connect_data_source(
     session: Dict[str, Any] = Depends(get_current_tenant_session),
     db: Session = Depends(get_db),
 ):
-    """Save customer data source metadata. This endpoint does not connect to the external database."""
+    """Connect and encrypt a customer's external database or register data source metadata."""
     org = session["organization"]
+    raw_uri = (req.connection_uri or "").strip() or None
+    connection_ref = None
+    source_status = "registered"
+    discovered_tables: List[str] = []
+    message = f"Data source '{req.name}' registered."
 
+    if raw_uri:
+        try:
+            normalize_connection_uri(req.source_type, raw_uri)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+        test_res = test_external_database(
+            source_type=req.source_type,
+            connection_uri=raw_uri,
+            allowlisted_schemas=req.allowlisted_schemas,
+            allowlisted_tables=req.allowlisted_tables,
+        )
+        if not test_res.get("success"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=test_res.get("message") or "Could not connect to external database.",
+            )
+        connection_ref = encrypt_credentials({"connection_uri": raw_uri})
+        source_status = "connected"
+        discovered_tables = test_res.get("discovered_tables") or []
+        message = test_res.get("message") or f"Data source '{req.name}' connected."
+
+    allowlisted_tables = req.allowlisted_tables or []
     schema_config = {
-        "allowlisted_tables": req.allowlisted_tables or [],
+        "allowlisted_tables": allowlisted_tables,
         "allowlisted_schemas": req.allowlisted_schemas or [],
         "read_only": req.read_only,
+        "discovered_tables": discovered_tables,
     }
 
     new_source = DataSource(
         organization_id=org.id,
         name=req.name,
         source_type=req.source_type,
-        connection_ref=None,
+        connection_ref=connection_ref,
         schema_config=schema_config,
-        status="registered",
+        status=source_status,
     )
     db.add(new_source)
     db.commit()
     db.refresh(new_source)
 
     return {
-        "id": new_source.id,
-        "name": new_source.name,
-        "source_type": new_source.source_type,
-        "status": new_source.status,
-        "schema_config": new_source.schema_config,
-        "message": f"Data source '{req.name}' was registered. Connectivity is not configured.",
+        **_serialize_data_source(new_source),
+        "discovered_tables": discovered_tables,
+        "message": message,
     }
 
 
 @router.post("/test")
-def test_data_source(req: ConnectDataSourceRequest):
-    """Report the current external database connectivity capability."""
-    return {
-        "success": False,
-        "source_type": req.source_type,
-        "discovered_tables": [],
-        "status": "NOT_CONFIGURED",
-        "message": "External database connectivity checks are not configured. No connection was made.",
-    }
+def test_data_source(
+    req: ConnectDataSourceRequest,
+    session: Dict[str, Any] = Depends(get_current_tenant_session),
+):
+    """Test external database connectivity and discover available tables."""
+    return test_external_database(
+        source_type=req.source_type,
+        connection_uri=req.connection_uri or "",
+        allowlisted_schemas=req.allowlisted_schemas,
+        allowlisted_tables=req.allowlisted_tables,
+    )
+
+
+@router.post("/{source_id}/test")
+def test_saved_data_source(
+    source_id: str,
+    session: Dict[str, Any] = Depends(get_current_tenant_session),
+    db: Session = Depends(get_db),
+):
+    """Test connectivity for a saved data source and refresh its status."""
+    org = session["organization"]
+    source = (
+        db.query(DataSource)
+        .filter(DataSource.id == source_id, DataSource.organization_id == org.id)
+        .first()
+    )
+    if not source:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Data source not found")
+
+    raw_uri = decrypt_connection_uri(source.connection_ref)
+    cfg = source.schema_config or {}
+    res = test_external_database(
+        source_type=source.source_type,
+        connection_uri=raw_uri or "",
+        allowlisted_schemas=cfg.get("allowlisted_schemas"),
+        allowlisted_tables=cfg.get("allowlisted_tables"),
+    )
+    source.status = "connected" if res.get("success") else "error"
+    if res.get("success"):
+        source.schema_config = {**cfg, "discovered_tables": res.get("discovered_tables") or []}
+    db.commit()
+    return res
+
+
+@router.put("/{source_id}")
+def update_data_source(
+    source_id: str,
+    req: UpdateDataSourceRequest,
+    session: Dict[str, Any] = Depends(get_current_tenant_session),
+    db: Session = Depends(get_db),
+):
+    """Update a customer data source's configuration or connection URI."""
+    org = session["organization"]
+    source = (
+        db.query(DataSource)
+        .filter(DataSource.id == source_id, DataSource.organization_id == org.id)
+        .first()
+    )
+    if not source:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Data source not found")
+
+    if req.name is not None:
+        source.name = req.name
+    if req.source_type is not None:
+        source.source_type = req.source_type
+
+    cfg = dict(source.schema_config or {})
+    if req.allowlisted_tables is not None:
+        cfg["allowlisted_tables"] = req.allowlisted_tables
+    if req.allowlisted_schemas is not None:
+        cfg["allowlisted_schemas"] = req.allowlisted_schemas
+    if req.read_only is not None:
+        cfg["read_only"] = req.read_only
+
+    if req.connection_uri is not None:
+        raw_uri = req.connection_uri.strip()
+        if raw_uri:
+            try:
+                normalize_connection_uri(source.source_type, raw_uri)
+            except ValueError as exc:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+            test_res = test_external_database(
+                source_type=source.source_type,
+                connection_uri=raw_uri,
+                allowlisted_schemas=cfg.get("allowlisted_schemas"),
+                allowlisted_tables=cfg.get("allowlisted_tables"),
+            )
+            if not test_res.get("success"):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=test_res.get("message") or "Could not connect to external database.",
+                )
+            source.connection_ref = encrypt_credentials({"connection_uri": raw_uri})
+            source.status = "connected"
+            cfg["discovered_tables"] = test_res.get("discovered_tables") or []
+        else:
+            source.connection_ref = None
+            source.status = "registered"
+
+    source.schema_config = cfg
+    db.commit()
+    db.refresh(source)
+    return _serialize_data_source(source)
 
 
 @router.get("/knowledge")

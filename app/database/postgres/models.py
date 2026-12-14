@@ -2,6 +2,7 @@ from sqlalchemy import (
     Column,
     Integer,
     String,
+    Text,
     Float,
     Boolean,
     ForeignKey,
@@ -295,6 +296,53 @@ class AgentRun(Base):
     completed_at = Column(TIMESTAMP(timezone=True), nullable=True)
 
 
+class AgentAPIKey(Base):
+    """Agent-scoped public API credential. Only a one-way hash is persisted."""
+    __tablename__ = "agent_api_keys"
+
+    id = Column(String, primary_key=True, default=generate_uuid)
+    organization_id = Column(String, ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True)
+    agent_id = Column(String, ForeignKey("agents.id", ondelete="CASCADE"), nullable=False, index=True)
+    created_by = Column(String, ForeignKey("platform_users.id", ondelete="SET NULL"), nullable=True)
+    name = Column(String, nullable=False, default="Production key")
+    key_hash = Column(String, nullable=False, unique=True, index=True)
+    key_prefix = Column(String, nullable=False)
+    created_at = Column(TIMESTAMP(timezone=True), nullable=False, server_default=func.now())
+    last_used_at = Column(TIMESTAMP(timezone=True), nullable=True)
+    revoked_at = Column(TIMESTAMP(timezone=True), nullable=True)
+
+
+class AgentConversationMessage(Base):
+    """Server-side conversation history for external agent API calls."""
+    __tablename__ = "agent_conversation_messages"
+
+    id = Column(String, primary_key=True, default=generate_uuid)
+    organization_id = Column(String, ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True)
+    agent_id = Column(String, ForeignKey("agents.id", ondelete="CASCADE"), nullable=False, index=True)
+    conversation_id = Column(String, nullable=False, index=True)
+    role = Column(String, nullable=False)
+    content = Column(Text, nullable=False)
+    created_at = Column(TIMESTAMP(timezone=True), nullable=False, server_default=func.now(), index=True)
+
+
+class AgentAPIUsage(Base):
+    """Per-key request metrics for usage and latency reporting."""
+    __tablename__ = "agent_api_usage"
+
+    id = Column(String, primary_key=True, default=generate_uuid)
+    organization_id = Column(String, ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True)
+    agent_id = Column(String, ForeignKey("agents.id", ondelete="CASCADE"), nullable=False, index=True)
+    api_key_id = Column(String, ForeignKey("agent_api_keys.id", ondelete="SET NULL"), nullable=True, index=True)
+    run_id = Column(String, ForeignKey("agent_runs.id", ondelete="SET NULL"), nullable=True, index=True)
+    conversation_id = Column(String, nullable=True, index=True)
+    status = Column(String, nullable=False)
+    prompt_tokens = Column(Integer, nullable=False, default=0)
+    completion_tokens = Column(Integer, nullable=False, default=0)
+    total_tokens = Column(Integer, nullable=False, default=0)
+    latency_ms = Column(Float, nullable=False, default=0)
+    created_at = Column(TIMESTAMP(timezone=True), nullable=False, server_default=func.now(), index=True)
+
+
 class ExecutionStep(Base):
     """Step-by-step trace of agent execution."""
     __tablename__ = "execution_steps"
@@ -548,5 +596,6 @@ class AgentBuilderSession(Base):
     agent_draft_spec = Column(JSON, nullable=True)
     pending_interruption = Column(JSON, nullable=True)
     chat_history = Column(JSON, nullable=True)
+    builder_input = Column(JSON, nullable=True)
     created_at = Column(TIMESTAMP(timezone=True), nullable=False, server_default=func.now())
-    updated_at = Column(TIMESTAMP(timezone=True), nullable=False, server_default=func.now())
+    updated_at = Column(TIMESTAMP(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())

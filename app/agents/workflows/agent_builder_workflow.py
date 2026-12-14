@@ -44,7 +44,7 @@ logger = logging.getLogger("operon.agent_builder_workflow")
 PLAN_STAGES = [
     {"id": "understanding", "label": "Understanding Request", "description": "Parse instructions and extract agent objective"},
     {"id": "specification", "label": "Generating Specification", "description": "Formulate canonical agent rules and schema"},
-    {"id": "integrations", "label": "Connecting Integrations", "description": "Configure third-party providers with credentials"},
+    {"id": "integrations", "label": "Recommended Integrations", "description": "Optionally connect third-party providers now or add them later"},
     {"id": "data_sources", "label": "Configuring Data Sources", "description": "Attach tenant database allowlists and retrieval"},
     {"id": "tool_binding", "label": "Binding Tools", "description": "Validate permissions and bind authorized tools"},
     {"id": "evaluation", "label": "Running Evaluations", "description": "Run deterministic checks and model evaluation"},
@@ -125,19 +125,19 @@ async def step_specification(state: BuilderState) -> Dict[str, Any]:
     logger.info(f"[{state.thread_id}] Step: Generating Specification")
     plan = state.plan_steps
     for s in plan:
-        if s["id"] == "specification":
+        if s["id"] in {"understanding", "specification"}:
             s["status"] = "completed"
         elif s["id"] == "integrations":
-            s["status"] = "waiting_for_input"
+            s["status"] = "optional"
 
-    needed_integrations = state.agent_spec.get("required_integrations", ["zendesk", "slack"])
+    needed_integrations = state.agent_spec.get("recommended_integrations", state.agent_spec.get("required_integrations", []))
 
     interruption_payload = {
         "step": "integrations",
-        "title": "Connect Required Integrations",
-        "description": "The agent workflow requires authorization to third-party services. Configure credentials below.",
+        "title": "Recommended Integrations",
+        "description": "Integrations are optional. You can continue now and connect providers later from the agent settings.",
         "needed_integrations": needed_integrations,
-        "action_required": True,
+        "action_required": False,
     }
 
     return {
@@ -175,6 +175,68 @@ def persist_builder_session(state: BuilderState):
         db.commit()
 
 
+async def run_builder_start(thread_id: str) -> Dict[str, Any]:
+    """Build and persist a draft for an already-created durable builder session."""
+    with get_db_ctx() as db:
+        record = db.query(AgentBuilderSession).filter(AgentBuilderSession.thread_id == thread_id).first()
+        if not record:
+            raise ValueError(f"Builder session {thread_id} was not found.")
+        if record.status in {"paused_for_input", "ready_to_publish", "published"}:
+            return {"thread_id": thread_id, "status": record.status}
+        payload = dict(record.builder_input or {})
+        state = BuilderState(
+            thread_id=record.thread_id,
+            organization_id=record.organization_id,
+            user_id=record.user_id,
+            mode=payload.get("mode", "plain_english"),
+            model=payload.get("model", DEFAULT_MODEL),
+            prompt=payload.get("prompt", ""),
+            business_objective=payload.get("business_objective", ""),
+            instructions=payload.get("instructions", ""),
+            raw_json=payload.get("raw_json"),
+            status="in_progress",
+            current_step="understanding",
+            plan_steps=record.plan_steps or create_initial_plan_steps(),
+            chat_history=record.chat_history or [],
+        )
+        template_spec = payload.get("template_spec")
+        state.agent_spec = dict(template_spec or record.agent_draft_spec or {})
+        record.status = "generating"
+        record.pending_interruption = {"step": "understanding", "title": "Generating your agent plan", "action_required": False}
+        db.commit()
+
+    try:
+        if state.mode != "template":
+            result = await step_understand_request(state)
+            state.current_step = result["current_step"]
+            state.plan_steps = result["plan_steps"]
+            state.agent_spec = result["agent_spec"]
+            if payload.get("name"):
+                state.agent_spec["name"] = payload["name"]
+        result = await step_specification(state)
+        state.current_step = result["current_step"]
+        state.status = result["status"]
+        state.plan_steps = result["plan_steps"]
+        state.pending_interruption = result["pending_interruption"]
+        persist_builder_session(state)
+        return {"thread_id": thread_id, "status": state.status}
+    except Exception as exc:
+        logger.exception("Agent builder generation failed for %s", thread_id)
+        with get_db_ctx() as db:
+            record = db.query(AgentBuilderSession).filter(AgentBuilderSession.thread_id == thread_id).first()
+            if record and record.status != "published":
+                record.status = "failed"
+                record.pending_interruption = {
+                    "step": record.current_step,
+                    "title": "Agent plan generation failed",
+                    "description": "Your input was saved. Retry generation to continue.",
+                    "error": str(exc),
+                    "action_required": True,
+                }
+                db.commit()
+        raise
+
+
 async def resume_workflow_step(
     thread_id: str,
     action_type: str,
@@ -195,10 +257,11 @@ async def resume_workflow_step(
         new_status = "in_progress"
 
         if current_step == "integrations":
-            # User submitted integration settings / credentials
+            # Integrations are optional; provider connections can be added after publishing.
+            spec["recommended_integrations"] = spec.get("recommended_integrations", spec.get("required_integrations", []))
             for s in plan:
                 if s["id"] == "integrations":
-                    s["status"] = "completed"
+                    s["status"] = "skipped" if action_type == "skip" else "completed"
                 elif s["id"] == "data_sources":
                     s["status"] = "waiting_for_input"
 
@@ -207,7 +270,7 @@ async def resume_workflow_step(
             pending_interruption = {
                 "step": "data_sources",
                 "title": "Configure Customer Data Sources",
-                "description": "Configure read-only table allowlists, database connections, and hybrid retrieval mode.",
+                "description": "Configure read-only table allowlists, database connections, and retrieval mode.",
                 "needed_sources": spec.get("required_data_sources", ["postgres", "hybrid"]),
                 "action_required": True,
             }

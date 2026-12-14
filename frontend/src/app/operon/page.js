@@ -125,14 +125,16 @@ function OperonApp() {
   };
 
   // ── Domain handlers ──────────────────────────────────────────────────
-  const handleTriggerRun = async (agent, inputPayload = {}) => {
+  const handleTriggerRun = async (agent, inputPayload = {}, { openDetails = true } = {}) => {
     const res = await operonApi.runs.triggerRun({
         agent_id: agent.id,
         input_payload: inputPayload,
       });
     const runDetails = await operonApi.runs.getRunDetails(res.run_id);
-    setSelectedRun(runDetails);
-    await refreshAll();
+    const exactRun = { ...runDetails, run_id: runDetails.run_id || runDetails.id };
+    if (openDetails) setSelectedRun(exactRun);
+    refreshAll().catch(() => {});
+    return exactRun;
   };
 
   const handleApprovalDecide = async (id, decision, comment) => {
@@ -144,6 +146,24 @@ function OperonApp() {
 
   const handleToolToggle = (tool) => {
     setTools((prev) => prev.map((t) => t.id === tool.id ? { ...t, enabled: !t.enabled } : t));
+  };
+
+  const handleBindToolToAgent = async (tool, agentId) => {
+    if (!agentId || !tool?.slug) throw new Error("Select an agent before binding a tool.");
+    const details = await operonApi.agents.getAgentDetails(agentId);
+    const actions = details.allowed_actions || [];
+    if (!actions.includes(tool.slug) && !actions.includes("*")) {
+      await operonApi.agents.updateAgent(agentId, {
+        allowed_actions: [...actions, tool.slug],
+        create_new_version: true,
+      });
+    }
+    await refreshAll();
+  };
+
+  const handleBindMcpToolToAgent = async (server, tool, agentId) => {
+    if (!tool.approved) await operonApi.toolsAndMcp.approveMcpTool(server.id, tool.id, true);
+    await handleBindToolToAgent({ slug: `mcp_${server.id}_${tool.name}` }, agentId);
   };
 
   const handleRequestTool = async (form) => {
@@ -248,8 +268,10 @@ function OperonApp() {
       case "tools_mcp":
         return (
           <ToolsMcpManager
-            tools={tools} mcpServers={mcpServers} toolRequests={toolRequests}
+            tools={tools} agents={agents} mcpServers={mcpServers} toolRequests={toolRequests}
             onToggleTool={handleToolToggle}
+            onBindTool={handleBindToolToAgent}
+            onBindMcpTool={handleBindMcpToolToAgent}
             onConnectMcp={async (server) => { await operonApi.toolsAndMcp.connectMcpServer(server); await refreshAll(); }}
             onDisconnectMcp={async (server) => { await operonApi.toolsAndMcp.disconnectMcpServer(server.id); await refreshAll(); }}
             onApproveMcpTool={async (server, tool, approved) => { await operonApi.toolsAndMcp.approveMcpTool(server.id, tool.id, approved); await refreshAll(); }}
@@ -270,10 +292,12 @@ function OperonApp() {
       case "settings":
         return <OperonSettingsView />;
       case "agent_detail":
-        return selectedAgent && agents.some((item) => item.id === selectedAgent.id) ? (
+        return selectedAgent ? (
           <AgentDetailView
             key={selectedAgent.id}
             agent={selectedAgent}
+            initialTab={selectedAgent.openIntegrate ? "integrate" : "overview"}
+            onTriggerRun={handleTriggerRun}
             onOpenRun={(r) => setSelectedRun(r)}
             onBack={() => handleTabChange("dashboard")}
             onRefresh={refreshAll}
@@ -354,10 +378,17 @@ function OperonApp() {
       {showWizard && (
         <AgentBuilderWorkspace
           onClose={() => setShowWizard(false)}
-          onAgentPublished={(newAgent) => {
+          onAgentPublished={async (newAgent) => {
             setShowWizard(false);
-            refreshAll();
-            if (newAgent) handleSelectAgent(newAgent);
+            await refreshAll();
+            if (newAgent) {
+              handleSelectAgent({
+                id: newAgent.agent_id || newAgent.id,
+                name: newAgent.name,
+                status: newAgent.status,
+                openIntegrate: true,
+              });
+            }
           }}
         />
       )}

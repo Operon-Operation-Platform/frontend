@@ -21,6 +21,7 @@ class TenantContext(BaseModel):
     data_sources: List[Dict[str, Any]] = Field(default_factory=list, description="Authorized data source configurations")
     integrations: List[Dict[str, Any]] = Field(default_factory=list, description="Authorized integration configurations")
     mcp_servers: List[Dict[str, Any]] = Field(default_factory=list, description="Connected and approved MCP servers")
+    custom_tools: List[Dict[str, Any]] = Field(default_factory=list, description="Tenant-created HTTP tools available to this agent")
     
     # Operating policies and guidelines
     instructions: str = Field("", description="System instructions and persona")
