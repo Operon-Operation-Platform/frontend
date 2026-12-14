@@ -38,7 +38,7 @@ The platform is designed around a simple principle:
 
 A complete product walkthrough will be added here.
 
-📺 **[Watch the Video Demonstration (Coming Soon)](#)** *(Replace `#` with your video URL once uploaded)*
+📺 **[Watch the Video Demonstration (Coming Soon)](https://www.loom.com/share/4df4e1ef25bd425289e0c37a709d3b76)**
 
 The walkthrough will cover:
 * Creating an agent using plain English, JSON, or a template.
