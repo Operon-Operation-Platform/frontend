@@ -520,6 +520,8 @@ def update_agent(
             latest_v.allowed_actions = req.allowed_actions
         if req.escalation_rules is not None:
             latest_v.escalation_rules = req.escalation_rules
+        if req.model_config_settings is not None:
+            latest_v.model_config_settings = req.model_config_settings
 
     if req.allowed_actions is not None:
         db.query(AgentTool).filter(AgentTool.agent_id == agent.id).delete(synchronize_session=False)

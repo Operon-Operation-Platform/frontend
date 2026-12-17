@@ -55,10 +55,12 @@ The walkthrough will cover:
 
 | Interface | Screenshot |
 | :--- | :--- |
-| **Workspace dashboard** | ![Workspace dashboard](docs/images/dashboard.png) |
-| **Agent creation** | ![Agent creation](docs/images/agent-creation.png) |
-| **Agent configuration** | ![Agent configuration](docs/images/agent-configuration.png) |
-| **Knowledge management** | ![Tools & Knowledge management](docs/images/knowledge-management.png) |
+| **Workspace dashboard** | ![Workspace dashboard](docs/images/Screenshot%202026-12-17%20141535.png) |
+| **Agent details and configuration** | ![Agent details and configuration](docs/images/Screenshot%202026-12-17%20141546.png) |
+| **Live runs and execution traces** | ![Live runs and execution traces](docs/images/Screenshot%202026-12-17%20141554.png) |
+| **Tools and MCP** | ![Tools and MCP](docs/images/Screenshot%202026-12-17%20141620.png) |
+| **Platform administration** | ![Platform administration](docs/images/Screenshot%202026-12-17%20141630.png) |
+| **Workspace settings and team members** | ![Workspace settings and team members](docs/images/Screenshot%202026-12-17%20141649.png) |
 
 
 ## 4. Key Capabilities

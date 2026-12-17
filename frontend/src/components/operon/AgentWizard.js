@@ -79,6 +79,7 @@ export default function AgentWizard({ onClose, onAgentCreated, onCreated }) {
   const [testInput, setTestInput] = useState({ subject: "", body: "", account_tier: "" });
   const [testResult, setTestResult] = useState(null);
   const [testLoading, setTestLoading] = useState(false);
+  const [savedAgentId, setSavedAgentId] = useState(null);
 
   const loadInitialData = useCallback(async () => {
     setMetadataLoading(true);
@@ -191,17 +192,7 @@ export default function AgentWizard({ onClose, onAgentCreated, onCreated }) {
     }
   };
 
-  const handleRunTest = async () => {
-    setTestLoading(true);
-    setTestResult(null);
-    setTestResult({ status: "unavailable", error: "Save the agent before running a test. Test executions require a persisted agent and a live runtime." });
-    setTestLoading(false);
-  };
-
-  const handleSaveAndActivate = async (status = "active") => {
-    setLoading(true);
-    try {
-      const payload = {
+  const buildAgentPayload = (status) => ({
         template_key: selectedTemplate,
         name: agentName || "My New Agent",
         description: agentDescription,
@@ -224,9 +215,58 @@ export default function AgentWizard({ onClose, onAgentCreated, onCreated }) {
         },
         branch_ids: selectedBranch ? [selectedBranch] : [],
         status: status,
-      };
+      });
 
-      await operonApi.agents.createAgent(payload);
+  const persistAgent = async (status) => {
+    const payload = buildAgentPayload(status);
+    if (savedAgentId) {
+      await operonApi.agents.updateAgent(savedAgentId, payload);
+      return savedAgentId;
+    }
+    const created = await operonApi.agents.createAgent(payload);
+    if (!created?.id) throw new Error("The API saved the agent but did not return its ID.");
+    setSavedAgentId(created.id);
+    return created.id;
+  };
+
+  const handleRunTest = async () => {
+    setTestLoading(true);
+    setTestResult(null);
+    const startedAt = Date.now();
+    try {
+      const message = [testInput.subject.trim(), testInput.body.trim()].filter(Boolean).join("\n\n");
+      if (!message) throw new Error("Enter a subject or body for the test inquiry.");
+      // Persist the current wizard configuration as a draft so preview runs
+      // against exactly the instructions, rules, and tools shown in the form.
+      const id = await persistAgent("draft");
+      const preview = await operonApi.agents.previewAgent(id, {
+        message,
+        customer_data: { account_tier: testInput.account_tier || "" },
+      });
+      setTestResult({
+        status: "succeeded",
+        latency_ms: Date.now() - startedAt,
+        steps: [{ name: "Agent preview", duration: Date.now() - startedAt }],
+        draft_response: preview.text || "The agent returned an empty response.",
+        actions: preview.actions || [],
+      });
+    } catch (error) {
+      const detail = error?.body?.detail;
+      setTestResult({
+        status: "failed",
+        latency_ms: Date.now() - startedAt,
+        error: typeof detail === "string" ? detail : (error.message || "Agent preview failed."),
+      });
+    } finally {
+      setTestLoading(false);
+    }
+  };
+
+  const handleSaveAndActivate = async (status = "active") => {
+    setLoading(true);
+    try {
+      await persistAgent(status);
+
       handleAgentCreated?.();
       onClose();
     } catch (e) {
@@ -767,7 +807,7 @@ export default function AgentWizard({ onClose, onAgentCreated, onCreated }) {
                 <div className="p-4 rounded-xl bg-white dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 space-y-3">
                   <div className="text-xs font-bold uppercase tracking-wider text-cyan-400 flex items-center justify-between">
                     <span>Test Inquiry Payload</span>
-                    <span className="text-slate-500 font-mono">POST /runs/trigger</span>
+                    <span className="text-slate-500 font-mono">POST /agents/:id/preview</span>
                   </div>
 
                   <div>
@@ -837,12 +877,19 @@ export default function AgentWizard({ onClose, onAgentCreated, onCreated }) {
                           ))}
                         </div>
 
-                        <div>
+                        {testResult.draft_response && <div>
                           <div className="text-[11px] font-semibold text-slate-400 uppercase mb-1">Synthesized Resolution Draft:</div>
                           <div className="p-2.5 rounded bg-slate-900 border border-slate-800 text-xs text-slate-200 font-mono whitespace-pre-wrap max-h-36 overflow-y-auto">
                             {testResult.draft_response}
                           </div>
-                        </div>
+                        </div>}
+                        {!!testResult.actions?.length && <div className="text-xs text-slate-300">
+                          <div className="text-[11px] font-semibold text-slate-400 uppercase mb-1">Suggested actions</div>
+                          {testResult.actions.map((action, index) => <div key={`${action.type}-${index}`} className="rounded bg-slate-900 border border-slate-800 p-2 mb-1">
+                            <span className="font-semibold">{action.type}</span>{action.approval_required && <span className="ml-2 text-amber-400">Approval required</span>}
+                            {action.reason && <div className="mt-1 text-slate-400">{action.reason}</div>}
+                          </div>)}
+                        </div>}
                       </div>
                     )}
                   </div>

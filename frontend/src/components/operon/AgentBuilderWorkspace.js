@@ -222,6 +222,7 @@ export default function AgentBuilderWorkspace({ onClose, onAgentPublished }) {
     try {
       const restored = await operonApi.builder.getSession(threadId);
       setSession(restored);
+      setInterruptionFormData(restored.agent_spec?.data_sources || {});
       setPhase("workspace");
     } catch (err) {
       setErrorMsg(err.message || "Could not restore this agent setup.");
